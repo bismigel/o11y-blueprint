@@ -2,7 +2,7 @@ import { lstat, readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { slug, lineOf } from './app.js';
 import { INFRA_METRICS } from './infra.js';
-const KINDS = new Map([['Deployment','infra'],['StatefulSet','infra'],['Service','network'],['Ingress','network'],['NetworkPolicy','network']]);
+const KINDS = new Map([['Deployment','infra'],['StatefulSet','infra'],['DaemonSet','infra'],['Job','infra'],['CronJob','infra'],['Node','infra'],['Pod','placement'],['ReplicaSet','meta'],['Service','network'],['Ingress','network'],['NetworkPolicy','network']]);
 const MAX_FILE = 2 * 1024 * 1024;
 async function readNamed(path, label, virtualPrefix) {
   let st; try { st = await lstat(path); } catch (e) { throw new Error(`Cannot read ${label} ${basename(path)}: ${e.message}`); }
@@ -45,7 +45,19 @@ function nodeForItem(item, virtualPath) {
   const podLabels = labelsOf(item.spec?.template?.metadata?.labels);
   const pick = (src) => Object.fromEntries(Object.entries(src).filter(([k]) => ['app', 'app.kubernetes.io/name'].includes(k)));
   const labels = { ...pick(podLabels), ...pick(identityLabels) };
-  if (kind === 'Deployment' || kind === 'StatefulSet') {
+  if (kind === 'Node') {
+    const roles = Object.keys(identityLabels).filter(k => k.startsWith('node-role.kubernetes.io/')).map(k => k.slice('node-role.kubernetes.io/'.length)).filter(Boolean);
+    return {
+      id: `infra-node-${slug(name)}`, label: name,
+      description: roles.length ? `Kubernetes node ${name} (${roles.join(', ')})` : `Kubernetes node ${name}`,
+      service: slug(name), kind: 'node', zone: 'default', pos: { x: 0, y: 0, w: 180, h: 120 }, pinned: false,
+      source_files: [virtualPath], runs_on: [], obs: infraObs(), discovered_in_runtime: true,
+      _names: [slug(name), name.toLowerCase()], _labels: identityLabels,
+      identity: { name: slug(name), labels: identityLabels, images: [], hosts: [name.toLowerCase()], selectors: {}, backends: [] },
+      runtime: { type: 'host', platform: 'kubernetes', containers: [], source: ev },
+    };
+  }
+  if (kind === 'Deployment' || kind === 'StatefulSet' || kind === 'DaemonSet' || kind === 'Job' || kind === 'CronJob') {
     const obs = infraObs();
     const containers = containersOf(item);
     for (const c of containers) {
@@ -71,12 +83,41 @@ function nodeForItem(item, virtualPath) {
 }
 export async function loadRuntimeNodes(path) {
   const { items, virtualPath } = await loadK8sDump(path);
-  return { nodes: items.map(it => nodeForItem(it, virtualPath)), virtualPath, count: items.length };
+  const rsOwner = new Map();
+  for (const it of items) {
+    if (it.kind !== 'ReplicaSet') continue;
+    const ns = typeof it.metadata.namespace === 'string' ? it.metadata.namespace : '';
+    const ref = (it.metadata.ownerReferences || []).find(r => r && r.kind === 'Deployment' && typeof r.name === 'string');
+    if (ref) rsOwner.set(`${ns}:${it.metadata.name}`, ref.name);
+  }
+  const placements = [];
+  for (const it of items) {
+    if (it.kind !== 'Pod') continue;
+    const nodeName = typeof it.spec?.nodeName === 'string' ? it.spec.nodeName.trim() : '';
+    if (!nodeName || !/^[a-zA-Z0-9][\w.-]*$/.test(nodeName)) continue;
+    const ns = typeof it.metadata.namespace === 'string' ? it.metadata.namespace : undefined;
+    const ev = `${virtualPath}:${it._line}`;
+    const ref = (it.metadata.ownerReferences || []).find(r => r && typeof r.kind === 'string' && typeof r.name === 'string');
+    if (!ref) continue;
+    let ownerKind = ref.kind.toLowerCase(), ownerName = ref.name;
+    if (ref.kind === 'ReplicaSet') {
+      const dep = rsOwner.get(`${ns || ''}:${ref.name}`);
+      ownerKind = 'deployment';
+      ownerName = dep || ref.name.replace(/-[a-z0-9]{5,10}$/, '');
+    }
+    if (['deployment', 'statefulset', 'daemonset', 'job', 'cronjob'].includes(ownerKind)) {
+      placements.push({ kind: ownerKind, name: slug(ownerName), rawName: ownerName.toLowerCase(), ns, nodeName, ev });
+    }
+  }
+  const nodes = items.filter(it => ['infra', 'network'].includes(KINDS.get(it.kind))).map(it => nodeForItem(it, virtualPath));
+  return { nodes, placements, virtualPath, count: items.length };
 }
 export function fuseRuntime(base, runtimeNodes) {
   const key = (n) => `${n.kind}:${(n._names?.[1] || n.service)}:${n._namespace || n.identity?.namespace || ''}`;
   for (const rn of runtimeNodes) {
-    const ex = base.find(n => key(n) === key(rn));
+    const ex = (rn.runtime?.type === 'host'
+      ? base.find(n => n.runtime?.type === 'host' && (n.service === rn.service || n._names?.includes(rn.service)))
+      : null) || base.find(n => key(n) === key(rn));
     if (!ex) { base.push(rn); continue; }
     if (!ex.source_files.includes(rn.source_files[0])) ex.source_files.push(rn.source_files[0]);
     // Preserve static obs/runtime; fill only missing probe/limit evidence.
@@ -85,6 +126,28 @@ export function fuseRuntime(base, runtimeNodes) {
     if (!ex.runtime) ex.runtime = rn.runtime;
   }
   return base;
+}
+export function applyRuntimePlacements(infraNodes, placements = []) {
+  if (!placements.length) return infraNodes;
+  const hostByName = new Map();
+  for (const n of infraNodes) {
+    if (n.runtime?.type !== 'host') continue;
+    hostByName.set(n.service, n);
+    for (const nm of n._names || []) hostByName.set(nm, n);
+  }
+  for (const n of infraNodes) {
+    if (!['deployment', 'statefulset', 'daemonset', 'job', 'cronjob'].includes(n.kind)) continue;
+    const ns = n._namespace || n.identity?.namespace;
+    const matched = placements.filter(p => p.kind === n.kind && (p.name === n.service || p.rawName === n.service || n._names?.includes(p.rawName)) && (!p.ns || !ns || p.ns === ns));
+    if (!matched.length) continue;
+    const nodeNames = [...new Set(matched.map(p => p.nodeName))].sort();
+    if (n.runtime) n.runtime.placement = { label: nodeNames.join(', '), source: matched[0].ev };
+    for (const hostName of nodeNames) {
+      const host = hostByName.get(slug(hostName)) || hostByName.get(hostName.toLowerCase());
+      if (host && !n.runs_on.includes(host.id)) n.runs_on.push(host.id);
+    }
+  }
+  return infraNodes;
 }
 export function disambiguateNamespaces(nodes) {
   const byId = new Map(); for (const n of nodes) { if (!byId.has(n.id)) byId.set(n.id, []); byId.get(n.id).push(n); }
@@ -112,6 +175,10 @@ function matchesTarget(node, t) {
   if (ns && nodeNs && ns !== nodeNs) return false;
   const name = node.identity?.name || node.service;
   const appLabels = Object.values(node.identity?.labels || {});
+  if (node.runtime?.type === 'host') {
+    const instHost = typeof L.instance === 'string' ? L.instance.split(':')[0] : null;
+    if (L.node === name || L.nodename === name || L.host === name || instHost === name) return true;
+  }
   if (L.service === name) return true;
   if (L.__meta_kubernetes_service_name === name) return true;
   if (L.__meta_kubernetes_pod_label_app && appLabels.includes(L.__meta_kubernetes_pod_label_app) && (L.__meta_kubernetes_pod_owner_name === name || L.owner === name)) return true;

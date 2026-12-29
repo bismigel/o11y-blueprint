@@ -5,7 +5,7 @@ import { slug, lineOf } from './app.js';
 import { detectInfra, yamlDocs, field, mapping } from './infra.js';
 import { detectNetwork } from './network.js';
 const MAX_FILE = 2 * 1024 * 1024;
-const ALLOW = /\.(ya?ml|tf|conf)$/i;
+const ALLOW = /\.(ya?ml|tf|conf|nix)$/i;
 const secretName = /(?:credential|secret|^\.env)/i;
 const SKIP_DIRS = new Set(['.git', '.o11y-blueprint', 'node_modules', 'vendor', '.terraform', '.venv', 'dist', 'coverage']);
 export const sourceKeyFor = (p) => 'sha256:' + createHash('sha256').update(resolve(p)).digest('hex');

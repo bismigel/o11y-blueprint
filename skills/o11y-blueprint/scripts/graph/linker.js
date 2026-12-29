@@ -32,7 +32,7 @@ export function linkBlueprint(input, overrides={}) {
     const appNames=new Set([ai.name, a.id, slugify(a.label??'')].filter(Boolean).map(norm));
     const scored=[];
     for(const c of infra){
-      if(['template','external'].includes(c.runtime?.type)) continue;
+      if(['template','external','host'].includes(c.runtime?.type)) continue;
       const ci=identityOf(c);
       if(!nsCompat(ai.namespace, ci.namespace)) continue;
       let score=0;
@@ -95,6 +95,7 @@ export function linkBlueprint(input, overrides={}) {
     if(l==='app') for(const via of e.network_via??[]) addArc(e.from, via, 'routes_via','app',e.id, e.evidence);
   }
   for(const a of app) for(const t of a.runs_on??[]) addArc(a.id,t,'runs_on','app');
+  for(const c of infra) for(const t of c.runs_on??[]) addArc(c.id,t,'runs_on','infra');
   // exposed_by: infra -> network
   for(const c of infra){
     const ci=identityOf(c);
