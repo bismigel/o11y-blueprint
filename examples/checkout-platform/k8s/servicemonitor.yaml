@@ -1,0 +1,13 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata: {name: web-app}
+spec:
+  selector: {matchLabels: {app: web-app}}
+  endpoints: [{port: http, path: /metrics, interval: 30s}]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata: {name: checkout-api}
+spec:
+  selector: {matchLabels: {app: checkout-api}}
+  endpoints: [{port: http, path: /metrics, interval: 30s}]

@@ -1,0 +1,26 @@
+{
+  "detectors": {
+    "logs": [
+      "corpLog\\."
+    ],
+    "metrics": [
+      "prom-client",
+      "register\\.metric",
+      "Histogram",
+      "Counter",
+      "Gauge",
+      "prometheus_client"
+    ],
+    "tracing": [
+      "traceparent",
+      "@opentelemetry",
+      "trace\\.getActiveSpan",
+      "tracer\\.startSpan"
+    ]
+  },
+  "weights": {
+    "app": 0.6,
+    "infra": 0.25,
+    "network": 0.15
+  }
+}

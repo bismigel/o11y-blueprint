@@ -1,0 +1,19 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata: {name: checkout-platform}
+spec:
+  groups:
+    - name: checkout-platform
+      rules:
+        - alert: HighErrorRate
+          expr: sum(rate(http_requests_total{service="checkout-api",status=~"5.."}[5m])) / sum(rate(http_requests_total{service="checkout-api"}[5m])) > 0.05
+          for: 5m
+          labels: {service: checkout-api, severity: page}
+          annotations:
+            summary: "High 5xx rate on checkout-api"
+            runbook_url: "https://runbooks.example.com/checkout-api/high-error-rate"
+        - alert: CheckoutLatencyHigh
+          expr: histogram_quantile(0.95, sum(rate(checkout_duration_seconds_bucket{service="checkout-api"}[5m])) by (le)) > 1
+          for: 10m
+          labels: {service: checkout-api, severity: warning}
+          annotations: {summary: "Checkout p95 latency high"}

@@ -1,0 +1,57 @@
+{
+  "version": "1.0",
+  "journeys": [
+    {
+      "id": "checkout",
+      "name": "Complete a purchase",
+      "tier": 0,
+      "steps": [
+        "web-app",
+        "checkout-api",
+        "payments-api"
+      ],
+      "reason": "Primary revenue path",
+      "updated_by": "user",
+      "updated_at": "2026-12-29T00:00:00Z"
+    },
+    {
+      "id": "send-receipt",
+      "name": "Send a purchase receipt",
+      "tier": 1,
+      "steps": [
+        "checkout-api",
+        "infra-statefulset-redis-queue",
+        "notification-worker"
+      ],
+      "reason": "Customers rely on emailed receipts after a successful purchase",
+      "updated_by": "user",
+      "updated_at": "2026-12-29T00:00:00Z"
+    }
+  ],
+  "nodes": {
+    "checkout-api": {
+      "label": "Complete and record customer orders",
+      "description": "Orchestrates checkout, calls payments, writes the order, and queues a receipt.",
+      "pos": {
+        "x": 140,
+        "y": 230,
+        "w": 180,
+        "h": 105
+      },
+      "pinned": true,
+      "obs": {
+        "slo_defined": true
+      },
+      "reason": "Checkout success SLO is tracked in the platform's external SLO catalog",
+      "updated_by": "user",
+      "updated_at": "2026-12-29T00:00:00Z"
+    }
+  },
+  "dismissed_gaps": {
+    "network:net-ingress-checkout-gateway:tls_expiry_alert": {
+      "reason": "Certificate expiry is monitored externally by the platform certificate service.",
+      "updated_by": "user",
+      "updated_at": "2026-12-29T00:00:00Z"
+    }
+  }
+}

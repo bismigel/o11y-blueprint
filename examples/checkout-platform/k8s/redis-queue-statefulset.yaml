@@ -1,0 +1,24 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis-queue
+  labels: {app: redis-queue, service: redis-queue}
+spec:
+  serviceName: redis-queue
+  replicas: 1
+  selector: {matchLabels: {app: redis-queue}}
+  template:
+    metadata:
+      labels: {app: redis-queue, service: redis-queue}
+    spec:
+      containers:
+        - name: redis-queue
+          image: redis:7
+          ports: [{containerPort: 6379}]
+          readinessProbe:
+            tcpSocket: {port: 6379}
+          livenessProbe:
+            tcpSocket: {port: 6379}
+          resources:
+            limits: {cpu: "500m", memory: "512Mi"}
+            requests: {cpu: "100m", memory: "256Mi"}

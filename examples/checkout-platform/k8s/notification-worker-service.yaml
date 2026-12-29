@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: notification-worker
+  labels: {app: notification-worker, service: notification-worker}
+spec:
+  selector: {app: notification-worker}
+  ports: [{name: http, port: 3000, targetPort: 3000}]

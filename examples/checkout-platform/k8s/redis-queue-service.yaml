@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-queue
+  labels: {app: redis-queue, service: redis-queue}
+spec:
+  selector: {app: redis-queue}
+  ports: [{name: http, port: 6379, targetPort: 6379}]

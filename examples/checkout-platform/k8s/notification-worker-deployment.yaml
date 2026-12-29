@@ -1,0 +1,14 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification-worker
+  labels: {app: notification-worker, service: notification-worker}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: notification-worker}}
+  template:
+    metadata: {labels: {app: notification-worker, service: notification-worker}}
+    spec:
+      containers:
+        - name: notification-worker
+          image: checkout-platform/notification-worker:latest

@@ -1,0 +1,24 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pg-main
+  labels: {app: pg-main, service: pg-main}
+spec:
+  serviceName: pg-main
+  replicas: 1
+  selector: {matchLabels: {app: pg-main}}
+  template:
+    metadata:
+      labels: {app: pg-main, service: pg-main}
+    spec:
+      containers:
+        - name: pg-main
+          image: postgres:16
+          ports: [{containerPort: 5432}]
+          readinessProbe:
+            tcpSocket: {port: 5432}
+          livenessProbe:
+            tcpSocket: {port: 5432}
+          resources:
+            limits: {cpu: "500m", memory: "512Mi"}
+            requests: {cpu: "100m", memory: "256Mi"}
