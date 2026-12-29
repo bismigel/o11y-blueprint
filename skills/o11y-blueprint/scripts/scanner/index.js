@@ -9,6 +9,8 @@ import { detectInfra } from './infra.js';
 import { detectNetwork } from './network.js';
 import { layout } from './layout.js';
 import { connectivityAlerts } from '../connectivity.js';
+import { loadExternalNodes, mergeNodes, enrichIdentity } from './external.js';
+import { loadRuntimeNodes, fuseRuntime, disambiguateNamespaces, applyPromTargets } from './runtime.js';
 const SKIP_DIRS = new Set(['.git', '.o11y-blueprint', 'node_modules', 'vendor', '.terraform', '.venv', 'dist', 'coverage']);
 const MAX_FILE = 2 * 1024 * 1024;
 const ALLOW = /\.(mjs|cjs|js|ts|tsx|jsx|py|go|ya?ml|json|tf|conf|sh|toml|md)$/i;
@@ -66,11 +68,16 @@ function dedupNodes(nodes) {
       for (const s of n.source_files) if (!ex.source_files.includes(s)) ex.source_files.push(s);
       ex.source_files.sort();
       for (const r of n.runs_on || []) if (!ex.runs_on.includes(r)) ex.runs_on.push(r);
+      for (const [k, v] of Object.entries(n.obs || {})) if (v === true && !ex.obs[k]) { ex.obs[k] = true; if (n.obs.evidence?.[k]) ex.obs.evidence[k] = n.obs.evidence[k]; }
+      for (const [k, v] of Object.entries(n.obs?.evidence || {})) if (!ex.obs.evidence[k]) ex.obs.evidence[k] = v;
     } else byId.set(n.id, n);
   }
   return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
-export async function scan(root) {
+export async function scan(root, options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) throw new Error('scan options must be an object with optional iac, k8sDump, promTargets');
+  if (options.iac !== undefined && !Array.isArray(options.iac)) throw new Error('scan option iac must be an array of local paths');
+  if (options.k8sDump !== undefined && typeof options.k8sDump !== 'string') throw new Error('scan option k8sDump must be a local file path');
   const config = await loadConfig(root);
   const detectors = compileDetectors(config || {});
   const files = []; await walk(root, '', files);
@@ -78,15 +85,22 @@ export async function scan(root) {
   const appNodes = services.map(s => ({
     id: s.id, label: s.name, description: `${s.framework} service ${s.name}`, service: slug(s.name),
     kind: s.framework, zone: s.framework === 'worker' ? 'Background processing' : 'Application services', pos: { x: 0, y: 0, w: 180, h: 120 }, pinned: false,
-    source_files: s.source_files, runs_on: [],
+    source_files: s.source_files, runs_on: [], identity: { name: s.id, labels: { app: s.id } },
     obs: detectServiceObs(s.srcFiles, detectors, bindAlerts(s, files), s.files),
   }));
-  const infraNodes = dedupNodes(detectInfra(files,services));
-  const netNodes = dedupNodes(detectNetwork(files));
+  const fileByPath = new Map(files.map(f => [f.path, f]));
+  let infraNodes = dedupNodes(detectInfra(files,services));
+  let netNodes = dedupNodes(detectNetwork(files));
+  let ext = { counts: { iac_files: 0 } };
+  if (options.iac !== undefined) { ext = await loadExternalNodes(options.iac, root); infraNodes = mergeNodes(infraNodes, ext.infra); netNodes = mergeNodes(netNodes, ext.network); for (const f of ext.files) fileByPath.set(f.path, f); }
+  enrichIdentity([...infraNodes, ...netNodes], fileByPath);
+  let runtimeInfo = null;
+  if (options.k8sDump !== undefined) { runtimeInfo = await loadRuntimeNodes(options.k8sDump); infraNodes = disambiguateNamespaces(fuseRuntime(infraNodes, runtimeInfo.nodes.filter(n => n.kind !== 'service' && n.id.startsWith('infra-')))); netNodes = disambiguateNamespaces(fuseRuntime(netNodes, runtimeInfo.nodes.filter(n => !n.id.startsWith('infra-')))); }
+  if (options.promTargets !== undefined) await applyPromTargets([...infraNodes, ...netNodes], options.promTargets);
   // runs_on: app -> infra workload matching name or label app/name.
   for (const s of services) {
     const app = appNodes.find(a => a.id === s.id);
-    const matched = infraNodes.filter(n => n._names.includes(s.id) || n._labels?.app === s.id || n._labels?.name === s.id || n._labels?.service === s.id);
+    const matched = infraNodes.filter(n => n._names.includes(s.id) || n._labels?.app === s.id || n._labels?.name === s.id || n._labels?.service === s.id || n.identity?.name === s.id || n.identity?.labels?.app === s.id || n.identity?.labels?.['app.kubernetes.io/name'] === s.id);
     app.runs_on = matched.filter(n=>n.runtime?.type!=='template').map(n=>n.id);
     if (matched.some(n=>n.runtime?.type==='template')) app.built_from=matched.filter(n=>n.runtime?.type==='template').map(n=>n.id);
   }
@@ -97,7 +111,7 @@ export async function scan(root) {
     edges.push({ ...e, id: `edge-${slug(e.from)}-${slug(e.to)}-${slug(e.protocol || 'call')}` });
   };
   const appByName = new Map(); for (const n of appNodes) appByName.set(n.id, n);
-  const infraByName = new Map(); for (const n of infraNodes) for (const nm of n._names) infraByName.set(nm, n);
+  const infraByName = new Map(); for (const n of infraNodes) { for (const nm of n._names) infraByName.set(nm, n); if (n.identity?.name) infraByName.set(n.identity.name, n); }
   const netByName = new Map(); for (const n of netNodes) for (const nm of n._names) netByName.set(nm, n);
   const extSeen = new Map();
   const externalNode = (kind, serviceName, destKey) => {
@@ -153,7 +167,7 @@ export async function scan(root) {
       }
     }
   }
-  for (const n of [...appNodes, ...infraNodes, ...netNodes]) { delete n._names; delete n._labels; delete n._hosts; delete n._selector; delete n._backends; delete n._backendEvidence; delete n._resourceEvidence; delete n._backendTls; }
+  for (const n of [...appNodes, ...infraNodes, ...netNodes]) { delete n._names; delete n._labels; delete n._hosts; delete n._selector; delete n._backends; delete n._backendEvidence; delete n._resourceEvidence; delete n._backendTls; delete n._namespace; }
   const layerOf = new Map();
   for (const n of appNodes) layerOf.set(n.id, 'app');
   for (const n of infraNodes) layerOf.set(n.id, 'infra');
@@ -167,6 +181,7 @@ export async function scan(root) {
   for (const l of Object.values(layers)) { const s = new Set(); l.edges = l.edges.filter(e => s.has(e.id) ? false : (s.add(e.id), true)); }
   layout(layers);
   const blueprint = { version: '1.0', project: (typeof config.project === 'string' && config.project) || basename(root.replace(/\/+$/, '')) || 'app', journeys: [], layers, connectivity_alerts:connectivityAlerts(files) };
+  if (options.iac !== undefined || options.k8sDump !== undefined || options.promTargets !== undefined) blueprint.sources = { ...(options.iac !== undefined ? { iac: (ext.aliases || []).map(a => a.alias), iac_files: ext.counts?.iac_files ?? 0 } : {}), ...(options.k8sDump !== undefined ? { k8sDump: runtimeInfo.virtualPath, dump_items: runtimeInfo.count } : {}), ...(options.promTargets !== undefined ? { promTargets: Array.isArray(options.promTargets) ? options.promTargets.map(p => `prometheus/${basename(p)}`) : `prometheus/${basename(options.promTargets)}` } : {}) };
   if (Object.hasOwn(config,'weights')) blueprint.weights = config.weights;
   return blueprint;
 }

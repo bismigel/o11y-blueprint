@@ -1,0 +1,7 @@
+[
+  {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "service": "checkout-api", "namespace": "checkout", "instance": "checkout-api-abc"}, "health": "up", "scrapeUrl": "http://checkout-api:3000/metrics"},
+  {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "service": "payments-api", "namespace": "checkout"}, "health": "down", "scrapeUrl": "http://payments-api:3000/metrics"},
+  {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "service": "checkout-api", "namespace": "other"}, "health": "up", "scrapeUrl": "http://other:3000/metrics"},
+  {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "__meta_kubernetes_pod_label_app": "checkout-api", "__meta_kubernetes_pod_owner_name": "checkout-api", "namespace": "checkout"}, "health": "down"},
+  {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "service": "web-app", "namespace": "checkout"}, "health": "down", "dropped": true}
+]

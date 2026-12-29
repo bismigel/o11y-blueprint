@@ -18,7 +18,7 @@ function makeNode({ id, label, description, service, kind, path, obs, names = []
 }
 export function detectNetwork(files) {
   const nodes = []; const seen = new Map();
-  const add = (n) => { if (!seen.has(n.id)) { seen.set(n.id, n); nodes.push(n); } };
+  const add = (n) => { if (seen.has(n.id)) { const ex = seen.get(n.id); if (!ex.source_files.includes(n.source_files[0])) ex.source_files.push(n.source_files[0]); for (const [k, v] of Object.entries(n.obs)) if (v === true && !ex.obs[k]) { ex.obs[k] = true; if (n.obs.evidence[k]) ex.obs.evidence[k] = n.obs.evidence[k]; } for (const [k, v] of Object.entries(n.obs.evidence)) if (!ex.obs.evidence[k]) ex.obs.evidence[k] = v; return; } seen.set(n.id, n); nodes.push(n); };
   for (const f of files) {
     if (/\.(ya?ml)$/i.test(f.path) && !/compose|docker-compose/i.test(f.path)) {
       for (const doc of yamlDocs(f.content)) {
