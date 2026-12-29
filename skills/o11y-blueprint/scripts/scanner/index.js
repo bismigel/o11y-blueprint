@@ -10,10 +10,10 @@ import { detectNetwork } from './network.js';
 import { layout } from './layout.js';
 import { connectivityAlerts } from '../connectivity.js';
 import { loadExternalNodes, mergeNodes, enrichIdentity } from './external.js';
-import { loadRuntimeNodes, fuseRuntime, disambiguateNamespaces, applyPromTargets } from './runtime.js';
+import { loadRuntimeNodes, fuseRuntime, applyRuntimePlacements, disambiguateNamespaces, applyPromTargets } from './runtime.js';
 const SKIP_DIRS = new Set(['.git', '.o11y-blueprint', 'node_modules', 'vendor', '.terraform', '.venv', 'dist', 'coverage']);
 const MAX_FILE = 2 * 1024 * 1024;
-const ALLOW = /\.(mjs|cjs|js|ts|tsx|jsx|py|go|ya?ml|json|tf|conf|sh|toml|md)$/i;
+const ALLOW = /\.(mjs|cjs|js|ts|tsx|jsx|py|go|ya?ml|json|tf|conf|sh|toml|md|nix)$/i;
 const SECRET_FILE = /(^|\/)(\.env(\..*)?|.*credentials.*|.*secrets?.*|.*\.pem$|.*\.key$|.*\.p12$|.*\.pfx$|id_rsa(\..*)?|id_ed25519(\..*)?|.*\.crt$|.*\.cer$)/i;
 async function walk(root, dir, out, excluded = new Set()) {
   let entries; try { entries = await readdir(join(root, dir), { withFileTypes: true }); } catch { return; }
@@ -98,13 +98,13 @@ export async function scan(root, options = {}) {
   if (options.iac !== undefined) { ext = await loadExternalNodes(options.iac, root); infraNodes = mergeNodes(infraNodes, ext.infra); netNodes = mergeNodes(netNodes, ext.network); for (const f of ext.files) fileByPath.set(f.path, f); }
   enrichIdentity([...infraNodes, ...netNodes], fileByPath);
   let runtimeInfo = null;
-  if (options.k8sDump !== undefined) { runtimeInfo = await loadRuntimeNodes(options.k8sDump); infraNodes = disambiguateNamespaces(fuseRuntime(infraNodes, runtimeInfo.nodes.filter(n => n.kind !== 'service' && n.id.startsWith('infra-')))); netNodes = disambiguateNamespaces(fuseRuntime(netNodes, runtimeInfo.nodes.filter(n => !n.id.startsWith('infra-')))); }
+  if (options.k8sDump !== undefined) { runtimeInfo = await loadRuntimeNodes(options.k8sDump); infraNodes = disambiguateNamespaces(applyRuntimePlacements(fuseRuntime(infraNodes, runtimeInfo.nodes.filter(n => n.kind !== 'service' && n.id.startsWith('infra-'))), runtimeInfo.placements)); netNodes = disambiguateNamespaces(fuseRuntime(netNodes, runtimeInfo.nodes.filter(n => !n.id.startsWith('infra-')))); }
   if (options.promTargets !== undefined) await applyPromTargets([...infraNodes, ...netNodes], options.promTargets);
   // runs_on: app -> infra workload matching name or label app/name.
   for (const s of services) {
     const app = appNodes.find(a => a.id === s.id);
     const matched = infraNodes.filter(n => n._names.includes(s.id) || n._labels?.app === s.id || n._labels?.name === s.id || n._labels?.service === s.id || n.identity?.name === s.id || n.identity?.labels?.app === s.id || n.identity?.labels?.['app.kubernetes.io/name'] === s.id);
-    app.runs_on = matched.filter(n=>n.runtime?.type!=='template').map(n=>n.id);
+    app.runs_on = matched.filter(n=>n.runtime?.type!=='template' && n.runtime?.type!=='host').map(n=>n.id);
     if (matched.some(n=>n.runtime?.type==='template')) app.built_from=matched.filter(n=>n.runtime?.type==='template').map(n=>n.id);
   }
   const edges = []; const seen = new Set();
@@ -151,6 +151,15 @@ export async function scan(root, options = {}) {
       if (done.has(key)) continue; done.add(key);
       const target = resolveDest(call) || externalNode(kindForDest(call), s.name, call.dest);
       addEdge({ from: s.id, to: target.id, protocol: kindForDest(call), trace_propagated: call.trace_propagated, ...(call.endpoint ? { endpoint:call.endpoint } : { connection_unbound:true }), network_via: netViaFor(target), evidence: call.trace_propagated ? { trace_propagated: call.evidence, link: call.evidence } : { link: call.evidence } });
+    }
+  }
+  // Workload -> host placement edges in the Infra layer.
+  const infraIds = new Set(infraNodes.map(n => n.id));
+  for (const n of infraNodes) {
+    for (const targetId of n.runs_on || []) {
+      if (infraIds.has(targetId) && targetId !== n.id) {
+        addEdge({ from: n.id, to: targetId, protocol: 'runs_on', relation: 'runs_on', trace_propagated: false, network_via: [], evidence: { link: n.runtime?.placement?.source || n.source_files[0] } });
+      }
     }
   }
   // Native network edges only between actual nodes.

@@ -1,5 +1,5 @@
-.orchestra/config.env
-**/.o11y-blueprint/*
-!**/.o11y-blueprint/blueprint.overrides.json
-node_modules/
+.o11y-blueprint/
+.orchestra/
 _site/
+/o11y-blueprint
+ui/node_modules/

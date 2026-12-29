@@ -1,5 +1,12 @@
 *
 !Dockerfile
-!skills/
-!skills/o11y-blueprint/
-!skills/o11y-blueprint/**
+!go.mod
+!go.sum
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!ui/
+!ui/**
+ui/node_modules/
+ui/dist/

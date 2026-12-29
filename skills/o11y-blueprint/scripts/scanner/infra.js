@@ -149,6 +149,45 @@ export function detectInfra(files, appServices = []) {
         add(makeNode({ id: `infra-tf-${slug(m[1])}-${slug(m[2])}`, label: `${m[1]} ${m[2]}`, description: `Terraform ${m[1]} ${m[2]}`, service: slug(m[2]), kind: slug(m[1]), path: f.path, obs, names: [slug(m[2]), m[2].toLowerCase()], runtime: { type: isHost ? 'host' : 'workload', platform:'terraform', containers: tfContainers, source: `${f.path}:${lineOf(f.content, m.index)}` } }));
       }
     }
+    if (/\.nix$/i.test(f.path)) {
+      const lines = f.content.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const ln = lines[i].replace(/#.*$/, '');
+        const m = ln.match(/\bnetworking\.hostName\s*=\s*"([a-zA-Z0-9][\w.-]*)"\s*;/);
+        if (!m) continue;
+        const hostName = m[1];
+        add(makeNode({ id: `infra-host-${slug(hostName)}`, label: hostName, description: `NixOS host ${hostName}`, service: slug(hostName), kind: 'host', path: f.path, obs: infraObs(), names: [slug(hostName), hostName.toLowerCase()], runtime: { type: 'host', platform: 'nixos', containers: [], source: `${f.path}:${i + 1}` } }));
+      }
+    }
+    if (/\.(ya?ml)$/i.test(f.path) && (/(?:^|\/)(?:inventory|hosts)(?:[-_.][^/]*)?\.ya?ml$/i.test(f.path) || /^\s*ansible_(?:host|connection):/m.test(f.content))) {
+      const lines = f.content.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const hm = lines[i].match(/^([ \t]*)hosts:[ \t]*(?:#.*)?$/);
+        if (!hm) continue;
+        const baseDepth = hm[1].length;
+        let hostDepth;
+        for (let j = i + 1; j < lines.length; j++) {
+          const ln = lines[j];
+          if (!ln.trim() || ln.trim().startsWith('#')) continue;
+          const depth = ln.search(/\S/);
+          if (depth <= baseDepth) break;
+          if (hostDepth === undefined) hostDepth = depth;
+          if (depth !== hostDepth) continue;
+          const em = ln.match(/^[ \t]*([a-zA-Z0-9][\w.-]*):[ \t]*(?:\{.*\}|#.*)?$/);
+          if (!em) continue;
+          const hostName = em[1];
+          let ansibleHost = null;
+          for (let k = j + 1; k < lines.length; k++) {
+            const sub = lines[k];
+            if (!sub.trim() || sub.trim().startsWith('#')) continue;
+            if (sub.search(/\S/) <= hostDepth) break;
+            const ah = sub.match(/^[ \t]*ansible_host:[ \t]*['"]?([^\s'"#]+)/);
+            if (ah) { ansibleHost = ah[1]; break; }
+          }
+          add(makeNode({ id: `infra-host-${slug(hostName)}`, label: hostName, description: ansibleHost ? `Ansible host ${hostName} (${ansibleHost})` : `Ansible host ${hostName}`, service: slug(hostName), kind: 'host', path: f.path, obs: infraObs(), names: [slug(hostName), hostName.toLowerCase(), ...(ansibleHost ? [ansibleHost] : [])], runtime: { type: 'host', platform: 'ansible', containers: [], source: `${f.path}:${j + 1}` } }));
+        }
+      }
+    }
   }
   // ServiceMonitor selectors match a Service's metadata labels, then the pod selector.
   const matches = (pattern, labels) => Object.keys(pattern).length > 0 &&
