@@ -207,6 +207,94 @@ test('an app-only repo does not imply a running host, measured infrastructure, o
   assert.ok(model.gaps.every(g=>g.layer==='app'));
 });
 
+
+test('multi-source Quick Scan fuses real snapshots, weighs paths, and never opens SQLite', async t=>{
+  const {root,path,merged}=await setup(t);
+  await mkdir(path(''));
+  await cp(sample,path('blueprint.overrides.json'));
+  const args=['all',root,'--iac',join(root,'infra-repo'),'--k8s-dump',join(root,'k8s-dump.json'),'--prom-targets',join(root,'prom-targets.json')];
+  const noSqlite=Number(process.versions.node.split('.')[0])>=22?['--no-experimental-sqlite']:[];
+  const output=execFileSync(process.execPath,[...noSqlite,CLI,...args],{encoding:'utf8'});
+  assert.match(output,/Overall/);
+  const bp=await merged();
+  assert.ok(bp.sources.iac_files>0);
+  assert.ok(bp.layers.infra.nodes.some(n=>n.discovered_in_runtime));
+  const states=new Set(bp.layers.infra.nodes.map(n=>n.scrape_status));
+  assert.ok(states.has('up') && (states.has('down')||states.has('missing')));
+  assert.ok(bp.gaps.some(g=>g.id.endsWith(':scrape_target')));
+  const redis=bp.graph_metrics.nodes['infra-statefulset-redis-queue'];
+  assert.deepEqual(redis.upstream_journeys,['checkout','send-receipt']);
+  assert.equal(redis.spof,true);
+  assert.ok(redis.blast_radius>1);
+  assert.ok(bp.graph.arcs.some(a=>a.relation_type==='runs_on' && a.from==='checkout-api'));
+  assert.ok(bp.graph.arcs.some(a=>a.relation_type==='exposed_by'));
+  assert.ok(bp.graph.arcs.some(a=>a.relation_type==='routes_via'));
+  assert.ok(bp.graph_metrics.blind_paths.some(p=>p.breaks.length>=2 && p.nodes.length>=2));
+  assert.ok(bp.gaps.some(g=>g.id==='infra:infra-statefulset-redis-queue:shared_visibility_spof' && g.severity==='critical'));
+  assert.ok(bp.gaps[0].impact>=bp.gaps[1].impact);
+  assert.ok(!(await readdir(path(''))).includes('workspace.db'));
+});
+
+test('workspace reconciles, preserves other repos, and supports guarded HTTP persistence', async t=>{
+  if (Number(process.versions.node.split('.')[0])<22){t.skip('Node.js 22 required for Workspace Mode');return;}
+  const {root,temp}=await setup(t);
+  const work=join(temp,'workspace'), second=join(temp,'other-repo');
+  await mkdir(work);await mkdir(second);
+  await writeFile(join(second,'index.js'),"const express=require('express');const app=express();app.get('/second',handler);");
+  const local=(...args)=>execFileSync(process.execPath,['--disable-warning=ExperimentalWarning',CLI,...args],{cwd:work,encoding:'utf8'});
+  const directDb=join(work,'.o11y-blueprint','workspace.db');
+  local('workspace','init');
+  local('workspace','ingest',root,'--iac',join(root,'infra-repo'),'--k8s-dump',join(root,'k8s-dump.json'),'--prom-targets',join(root,'prom-targets.json'));
+  assert.equal((await readFile(directDb)).subarray(0,15).toString(),'SQLite format 3');
+  const target='app:checkout-api:slo_defined';
+  let tasks=JSON.parse(local('tasks','export','--format','json'));
+  assert.ok(tasks.some(x=>x.gap_key===target));
+  local('tasks','update',target,'--status','in_progress','--owner','Platform','--milestone','first pass');
+  const ov=join(root,'.o11y-blueprint','blueprint.overrides.json');
+  await mkdir(join(root,'.o11y-blueprint'),{recursive:true});
+  await writeFile(ov,JSON.stringify({version:'1.0',nodes:{'checkout-api':{obs:{slo_defined:true},reason:'SLO verified by owner'}}}));
+  const resolved=local('workspace','ingest',root);
+  assert.match(resolved,/resolved: [1-9].*app:checkout-api:slo_defined/);
+  assert.match(local('tasks','list','--status','resolved','--owner','Platform'),/app:checkout-api:slo_defined/);
+  await writeFile(ov,JSON.stringify({version:'1.0'}));
+  local('workspace','ingest',second);
+  const reopened=local('workspace','ingest',root);
+  assert.match(reopened,/regressions: [1-9].*app:checkout-api:slo_defined/);
+  tasks=JSON.parse(local('tasks','export','--format','json'));
+  const item=tasks.find(x=>x.gap_key===target);
+  assert.equal(item.owner,'Platform');
+  assert.equal(item.milestone,'first pass');
+  assert.equal(item.regression,true);
+
+  const {serveWorkspace}=await import('../skills/o11y-blueprint/scripts/server.js');
+  const server=await serveWorkspace({port:0,dbPath:directDb});
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const base='http://127.0.0.1:'+server.address().port;
+  const state=async()=>{const r=await fetch(base+'/api/blueprint');assert.equal(r.status,200);return r.json();};
+  const bp=await state();
+  assert.ok(bp.layers.app.nodes.some(n=>n.source_repo==='other-repo'));
+  assert.ok(bp.layers.infra.nodes.some(n=>n.discovered_in_runtime)); // ingest reused the snapshot
+  assert.doesNotMatch(JSON.stringify(bp),new RegExp(temp.replace(/[.*+?^$(){}|[\]\\]/g,'\\$&')));
+  const endpoint='/api/work-items/'+encodeURIComponent(target);
+  const mutate=(p,body,origin)=>fetch(base+p,{method:'PATCH',headers:{'Content-Type':'application/json',...(origin?{Origin:origin}:{})},body:JSON.stringify(body)});
+  assert.equal((await mutate(endpoint,{owner:'unauthorized'},'https://example.invalid')).status,403);
+  const patched=await mutate(endpoint,{status:'blocked',owner:'On-call'},base);
+  assert.equal(patched.status,200);
+  assert.equal((await patched.json()).owner,'On-call');
+  assert.equal((await state()).work_items.find(x=>x.gap_key===target).status,'blocked');
+  const pos={x:10,y:20,w:150,h:100};
+  assert.equal((await mutate('/api/nodes/checkout-api/pin',{pos},base)).status,200);
+  assert.deepEqual(node(await state(),'app','checkout-api').pos,pos);
+  assert.equal((await mutate('/api/nodes/checkout-api/pin',{pos:{...pos,x:999}},base)).status,400);
+  const history=await (await fetch(base+'/api/history')).json();
+  assert.equal(history.length,4);
+  const html=await (await fetch(base)).text();
+  assert.match(html,/"server":true/);
+  assert.match(html,/Save to workspace/);
+  local('workspace','ingest',root);
+  assert.deepEqual(node(await state(),'app','checkout-api').pos,pos);
+});
+
 test('report is offline and importable-shape Grafana dashboards preserve topology', async t=>{
   const {root,path,merged}=await setup(t);
   const overrides=await json(sample);

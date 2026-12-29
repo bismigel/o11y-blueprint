@@ -1,5 +1,8 @@
 import { layout } from './scanner/layout.js';
 import { deriveConnectivity } from './connectivity.js';
+import { linkBlueprint } from './graph/linker.js';
+import { analyzeGraph } from './graph/analyze.js';
+import { MemoryGraphStore } from './store/memory.js';
 import { LAYERS, located, owns, validateBlueprint, validateOverrides, weights } from './schema.js';
 
 const scrub = (value) => {
@@ -10,7 +13,7 @@ const scrub = (value) => {
 };
 
 export function merge(generated, rawOverrides, previous, baseline, probes = {}) {
-  const bp = structuredClone(validateBlueprint(generated));
+  let bp = structuredClone(validateBlueprint(generated));
   const overrides = validateOverrides(rawOverrides);
   bp.weights = weights(bp.weights);
   const journeys = new Map(bp.journeys.map(j => [j.id,j]));
@@ -55,11 +58,14 @@ export function merge(generated, rawOverrides, previous, baseline, probes = {}) 
     }
   }
   layout(bp.layers, (previous ?? baseline)?.layers);
+  bp = linkBlueprint(bp,overrides);
   bp.connectivity = deriveConnectivity(bp.layers,bp.connectivity_alerts,overrides.edges,probes);
   delete bp.connectivity_alerts;
   bp.dismissed_gaps = structuredClone(overrides.dismissed_gaps);
   delete bp.scores;
   delete bp.gaps;
+  const memory = new MemoryGraphStore(bp);
+  bp.graph_metrics = analyzeGraph(memory.getBlueprint(),[]);
   return validateBlueprint(bp);
 }
 

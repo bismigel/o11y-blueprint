@@ -94,13 +94,13 @@ export function disambiguateNamespaces(nodes) {
 async function loadPromTargets(paths) {
   const out = []; let virtualPath;
   for (const p of paths) { const r = await readNamed(p, 'Prometheus targets snapshot', 'prometheus'); virtualPath = r.virtualPath; let data; try { data = JSON.parse(r.content); } catch (e) { throw new Error(`Invalid Prometheus targets snapshot ${basename(p)}: ${e.message}`); }
-    const arr = Array.isArray(data) ? data : Array.isArray(data.data) ? data.data : Array.isArray(data.targets) ? data.targets : null;
+    const arr = Array.isArray(data?.data?.activeTargets) ? data.data.activeTargets : Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : Array.isArray(data?.targets) ? data.targets : null;
     if (!arr) throw new Error(`Invalid Prometheus targets snapshot ${basename(p)}: expected an array or an object with data/targets array`);
     let cursor = 0;
     for (let i = 0; i < arr.length; i++) {
       const t = arr[i]; if (!t || typeof t !== 'object' || Array.isArray(t) || !t.labels || typeof t.labels !== 'object') throw new Error(`Invalid Prometheus targets snapshot ${basename(p)}: targets[${i}] needs a labels object`);
       const entry = Object.entries(t.labels)[0]; const needle = entry ? `${JSON.stringify(entry[0])}: ${JSON.stringify(entry[1])}` : null; const at = needle ? r.content.indexOf(needle, cursor) : -1; const line = at >= 0 ? lineOf(r.content, at) : 1; if (at >= 0) cursor = at + 1;
-      out.push({ labels: Object.fromEntries(Object.entries(t.labels).filter(([, v]) => typeof v === 'string')), health: typeof t.health === 'string' ? t.health : (typeof t.status === 'string' ? t.status : undefined), dropped: t.dropped === true || typeof t.droppedReason === 'string' || typeof t.dropped_reason === 'string', _line: line });
+      out.push({ labels: Object.fromEntries(Object.entries({...t.discoveredLabels,...t.labels}).filter(([, v]) => typeof v === 'string')), health: typeof t.health === 'string' ? t.health : (typeof t.status === 'string' ? t.status : undefined), dropped: t.dropped === true || typeof t.droppedReason === 'string' || typeof t.dropped_reason === 'string', _line: line });
     }
   }
   return { targets: out, virtualPath };
@@ -112,10 +112,9 @@ function matchesTarget(node, t) {
   if (ns && nodeNs && ns !== nodeNs) return false;
   const name = node.identity?.name || node.service;
   const appLabels = Object.values(node.identity?.labels || {});
-  const exactService = ['service', '__meta_kubernetes_service_name', 'job'].includes(Object.keys(L).find(k => L[k] === name || L[k] === node.service)) && L.service === name;
   if (L.service === name) return true;
   if (L.__meta_kubernetes_service_name === name) return true;
-  if (L.__meta_kubernetes_pod_label_app && appLabels.includes(L.__meta_kubernetes_pod_label_app) && (L.__meta_kubernetes_pod_owner_name === name || L.owner === name || L.__meta_kubernetes_pod_owner_kind === 'Deployment')) return true;
+  if (L.__meta_kubernetes_pod_label_app && appLabels.includes(L.__meta_kubernetes_pod_label_app) && (L.__meta_kubernetes_pod_owner_name === name || L.owner === name)) return true;
   if (L.pod && appLabels.includes(L.app || L.__meta_kubernetes_pod_label_app || '') && (L.__meta_kubernetes_pod_owner_name === name || L.owner === name)) return true;
   if (L.app && appLabels.includes(L.app) && (L.__meta_kubernetes_pod_owner_name === name || L.owner === name)) return true;
   return false;

@@ -11,12 +11,17 @@ import { linkIdentity } from './connectivity.js';
 import { emptyOverrides, readJSON, validateBlueprint, validateOverrides, validateProbeStore, writeJSON } from './schema.js';
 
 const HELP = `Usage: node cli.js <command>
-  scan [repo]                       Refresh blueprint.generated.json only
+  scan [repo] [sources]             Refresh blueprint.generated.json only
   merge [repo] [--baseline FILE]    Apply overrides and preserve last layout
   score [repo] [--write] [--baseline FILE] [--min-score N]
   build [repo]                      Write the offline report.html
   export grafana BLUEPRINT [-o DIR] Write native Canvas dashboards
-  all [repo] [--baseline FILE] [--min-score N]
+  all [repo] [sources] [--baseline FILE] [--min-score N]
+  workspace init [blueprint.json]  Initialize a Node.js 22 SQLite workspace
+  workspace ingest REPO [sources]  Ingest a repo into the current workspace
+  tasks list|update|export [args]   Manage the self-verifying checklist
+  serve [--port 4173] [--db FILE]    Serve the workspace on localhost
+  sources: --iac PATH (repeatable), --k8s-dump FILE, --prom-targets FILE
   probe [repo] --list              List grounded connections; no live requests
   probe [repo] --link ID --target URL
   probe [repo] --link ID --kube-context CTX --namespace NS --service NAME
@@ -28,17 +33,23 @@ function options(args, allowed) {
   while (args.length) {
     const a = args.shift();
     if (!a.startsWith('-')) { pos.push(a); continue; }
-    if (!allowed.includes(a) || Object.hasOwn(opts,a)) throw new Error(`unexpected or duplicate option: ${a}`);
-    if (['--write','--list'].includes(a)) { opts[a] = true; continue; }
+    if (!allowed.includes(a) || (a!=='--iac' && Object.hasOwn(opts,a))) throw new Error(`unexpected or duplicate option: ${a}`);
+    if (['--write','--list','--spof-only'].includes(a)) { opts[a] = true; continue; }
     const value = args.shift();
     if (!value || value.startsWith('-')) throw new Error(`missing value for ${a}`);
-    opts[a] = value;
+    if(a==='--iac')(opts[a] ??= []).push(value);
+    else opts[a] = value;
   }
   return { pos, opts };
 }
 
 async function main([cmd, ...args]) {
   if (!cmd || ['-h','--help','help'].includes(cmd)) { console.log(HELP); return; }
+  if (['workspace','tasks','serve'].includes(cmd)) {
+    if (Number(process.versions.node.split('.')[0]) < 22) throw new Error('Workspace Mode requires Node.js 22+ with node:sqlite; Quick Scan still supports Node.js 18+.');
+    await (await import('./workspace.js')).workspaceCommand([cmd,...args],options);
+    return;
+  }
   if (cmd === 'export') {
     const {pos,opts} = options(args,['-o']);
     if (pos.length !== 2 || pos[0] !== 'grafana') throw new Error('expected: export grafana BLUEPRINT [-o DIR]');
@@ -49,9 +60,10 @@ async function main([cmd, ...args]) {
     for (const path of await exportGrafana(bp,output)) console.log(path);
     return;
   }
+  const sources = ['--iac','--k8s-dump','--prom-targets'];
   const allowed = {
-    scan:[], merge:['--baseline'], score:['--write','--baseline','--min-score'], build:[],
-    all:['--baseline','--min-score'], probe:['--list','--link','--target','--kube-context','--namespace','--service'],
+    scan:sources, merge:['--baseline'], score:['--write','--baseline','--min-score'], build:[],
+    all:['--baseline','--min-score',...sources], probe:['--list','--link','--target','--kube-context','--namespace','--service'],
   };
   if (!Object.hasOwn(allowed,cmd)) throw new Error(`unknown command: ${cmd}`);
   const {pos,opts} = options(args,allowed[cmd]);
@@ -94,7 +106,7 @@ async function main([cmd, ...args]) {
   if (minimum !== null && (!Number.isFinite(minimum) || minimum < 0 || minimum > 100)) throw new Error('--min-score must be between 0 and 100');
   let bp;
   if (cmd === 'scan' || cmd === 'all') {
-    const result = validateBlueprint(await scan(root));
+    const result = validateBlueprint(await scan(root,{iac:opts['--iac'],k8sDump:opts['--k8s-dump'],promTargets:opts['--prom-targets']}));
     await writeJSON(generated,result);
     await writeFile(path('.gitignore'), '*\n!.gitignore\n!blueprint.overrides.json\n', { flag: 'wx' })
       .catch(err => { if (err.code !== 'EEXIST') throw err; });

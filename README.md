@@ -1,71 +1,101 @@
 # o11y-blueprint
 
-A portable agent skill and zero-dependency Node.js 18+ CLI. Map customer journeys across application, runtime infrastructure, and connectivity; see what observability is actually evidenced; keep human corrections and layout separate from discovery.
+An interactive App, Infra, and Network blueprint that scores observability gaps, tracks fixes, and compiles to Grafana Canvas.
+
+[Live demo](https://bismigel.github.io/o11y-blueprint/) · [Agent skill](skills/o11y-blueprint/SKILL.md) · [Apache 2.0](LICENSE)
+
+| | Quick Scan | Workspace Mode |
+|---|---|---|
+| Runtime | Node.js 18+, no dependencies | Node.js 22+ with built-in SQLite |
+| Output | Offline `report.html`, merged graph, Grafana JSON | Persistent multi-repo graph, score history, checklist, local web server |
+| Use it for | Understanding a repo or a customer journey | Tracking fixes and verifying what changed over time |
 
 ## Quick start
 
-```sh
-node skills/o11y-blueprint/scripts/cli.js all examples/checkout-platform
-open examples/checkout-platform/.o11y-blueprint/report.html # or open in any modern browser
-node --test test/pipeline.test.js
-```
-
-Use the absolute path to `scripts/cli.js` for a target outside this repository. Copy or symlink the entire [skill directory](skills/o11y-blueprint/) into your agent's skill search path (for example `.claude/skills/o11y-blueprint` for Claude Code, `.agents/skills/o11y-blueprint` for Codex, or `.pi/skills/o11y-blueprint` for Pi). It includes its own ESM package marker; no npm install. Ask the agent “Make an o11y blueprint” to refine customer journeys and labels from repo context.
-
-| Artifact under `.o11y-blueprint/` | Purpose |
-| --- | --- |
-| `blueprint.generated.json` | Rebuilt machine discovery |
-| `blueprint.overrides.json` | Human decisions and pins; review and commit this file |
-| `blueprint.json` | Merged topology, evidence, scores and gaps |
-| `blueprint.probes.json` | Optional latest live observation per link; ignored by Git |
-| `report.html` | Offline graph. Export Overrides downloads JSON; put it back in the target repo, then merge, score and build |
-| `grafana/grafana-{app,infra,network}.json` | Standalone native Canvas dashboards |
-
-`scan`, `merge`, `score --write`, and `build` can be run separately. `score --min-score 70` exits 2 below the floor, or 1 for invalid input. Pass a saved, scored `blueprint.json` to `--baseline` for score and gap deltas. Matching nodes keep their positions; fresh arrivals stage on the right. The scanner doesn't read or write overrides. It bootstraps a local ignore file so generated reports aren't accidentally committed.
-
-## Try it on a real repository
+Clone this repository. Copy or symlink the entire `skills/o11y-blueprint` directory into `.claude/skills/`, `.agents/skills/` (Codex), or `.pi/skills/` in your target repo. Ask the agent **“Make an o11y blueprint”** to refine the customer journeys, or run the CLI directly:
 
 ```sh
 CLI=/absolute/path/to/o11y-blueprint/skills/o11y-blueprint/scripts/cli.js
-cd /path/to/target-repo
-node "$CLI" all .
+node "$CLI" all /path/to/app
 ```
 
-Open `.o11y-blueprint/report.html`. **App** shows calls. **Infra** shows declared workloads, container templates, data stores, and identified hosts. It scores CPU, memory, restarts, and replicas/availability or disk telemetry as applicable. Health probes, limits, and scraping configuration are shown separately. The scanner won't infer pod placement. **Connectivity** shows directed links and their evidence. Kubernetes Services, policies, and gateways are supporting resources, not scored links.
+Open `/path/to/app/.o11y-blueprint/report.html`. **App** shows calls, **Infra** shows runtime declarations and telemetry, and **Connectivity** shows directed paths and their evidence. **Start here** walks through a customer journey. **Roadmap** lets you stage checklist edits for export. The scanner won't invent nodes, pod placement, or monitor coverage. Missing evidence isn't proof that telemetry doesn't exist elsewhere.
 
-Normal scans never probe anything. For a confirmed target only:
+### Fuse a separate deployment repo and snapshots
 
 ```sh
-node "$CLI" probe . --list
-node "$CLI" probe . --link '<link-id>' --target 'https://<confirmed-host>/healthz'
-node "$CLI" all .
+node "$CLI" all /path/to/app \
+  --iac /path/to/gitops --iac /path/to/terraform \
+  --k8s-dump /path/to/k8s-dump.json \
+  --prom-targets /path/to/prom-targets.json
 ```
 
-The HTTP check resolves the name from this machine and makes one `HEAD` request with no redirects or credentials. HTTPS uses standard certificate verification. A response can establish reachability without proving health (for example, a 405). Only the URL origin is stored, not the path or IP address. The specified URL is an operator-selected target, not automatically verified as the deployed address for the link.
+These are local inputs. For Kubernetes, use a pre-collected read-only `kubectl get deploy,sts,svc,ing,netpol -o json` snapshot; for Prometheus, a saved `/api/v1/targets` response. Use sources from the same intended environment. Static Helm templates are heuristic; use rendered manifests when you need accurate values. Scrape health proves target state in the supplied snapshot, not that specific metrics were collected. Relative evidence prefixes identify external inputs. GitOps manifests, snapshots, and generated reports can contain internal names; only publish fixtures or reviewed data.
 
-Alternatively, use `probe . --link '<link-id>' --kube-context '<confirmed-context>' --namespace '<namespace>' --service '<service>'` to read EndpointSlice readiness if `kubectl` and access are available. Kubernetes API state doesn't prove pod-to-pod reachability. With no confirmed target the link stays **Not checked live**; missing tools or access leave it **Unknown**. Live checks never earn readiness points.
+The graph counts affected upstream journeys and direct fan-in. **SPOF** means shared dependency with a critical visibility gap, not proof that the service has no redundancy. **Blind paths** are bounded examples of consecutive observability gaps, not an exhaustive outage forecast.
 
-## Evidence and scope
+### Optional live checks
 
-Discovery is static and heuristic. It recognizes common source and manifest shapes, not arbitrary source semantics, all YAML/HCL variants, rendered Helm or live config. It never renders templates or contacts a cluster. Rendered manifests can be scanned if checked into the target; missing evidence is not proof of missing coverage. The agent supplies business journeys and reviews ambiguous detector results. Applicable checks without coverage evidence score zero; unidentified external runtimes and layers with no assessable subjects aren't scored. For App, a node without detected outgoing calls gets not-applicable trace continuity credit. Empty layers display zero but are excluded from the overall weighted denominator. Criticality weights are 3/2/1 by tier; linked infrastructure/network inherit relevant journey weight.
+Normal scans never contact endpoints. If you own or are authorized to check a confirmed health URL:
 
-For a trusted repository, register regex strings in `.o11y-blueprint.config.json`. A custom wrapper match credits that signal only, with a source location. Metric SDKs and tracing wrappers don't automatically prove request counters or edge propagation. Runtime queries need a literal selector binding on the matching metric, such as `container_cpu_usage_seconds_total{container="checkout-api"}`. Bind a Prometheus rule to a specific connection using an `o11y_link` or `connection_id` label with its CLI link ID. After the readiness model changes, create a fresh score baseline before comparing deltas.
-
-```json
-{
-  "detectors": {
-    "logs": ["corpLog\\."],
-    "metrics": ["acmeMetrics"],
-    "tracing": ["acmeTrace"]
-  },
-  "weights": { "app": 0.6, "infra": 0.25, "network": 0.15 }
-}
+```sh
+node "$CLI" probe /path/to/app --list
+node "$CLI" probe /path/to/app --link '<link-id>' --target 'https://<confirmed-host>/healthz'
+node "$CLI" all /path/to/app
 ```
 
-The report opens with a map and an overview. **Start here** plays a customer journey one step at a time, crossing into infrastructure or network when the journey includes those nodes. Set optional `description` and `step_notes` (a map keyed by node ID) on your journey overrides to tell that story in plain language. Use **Gaps** for remediation and **Inspect** for evidence and related components.
+This performs name resolution and one `HEAD` request with certificate verification, no redirects or credentials. Alternatively supply `--kube-context CTX --namespace NS --service NAME` instead of `--target` to read EndpointSlice readiness. Results are scoped to the CLI machine or Kubernetes API; neither proves pod-to-pod reachability. Missing access is unknown, and live results do not earn readiness points.
 
-See the [example overrides](examples/checkout-platform/.o11y-blueprint/blueprint.overrides.json) and [agent workflows](skills/o11y-blueprint/SKILL.md). The viewer and exported dashboards can contain internal names and paths, so share them only with the intended audience.
+## Workspace Mode
 
-## Grafana
+From a directory where you want to keep the workspace (not necessarily any of the scanned repos):
 
-Import the three JSON files via **Dashboards → New → Import** on a Canvas-capable Grafana (JSON shapes target Grafana 11.6). Select **DS_PROMETHEUS** for the Canvas placeholder PromQL and **DS_TESTDATA** for the static scores and gap tables; add a TestData data source if necessary. Replace placeholder metrics/labels with deployed ones. Canvas readings are live placeholders with readiness fallbacks, not a live calculation of the static readiness score. Dashboard links preserve the selected service context; they don't redeploy the blueprint or rewrite its layout.
+```sh
+node "$CLI" workspace init                       # optionally pass a scored blueprint.json
+node "$CLI" workspace ingest /path/to/app --iac /path/to/gitops
+node "$CLI" workspace ingest /path/to/another-app
+node "$CLI" tasks list --status open --spof-only
+node "$CLI" tasks update '<gap-key>' --status in_progress --owner 'platform'
+node "$CLI" tasks export --format csv
+node "$CLI" serve --port 4173
+```
+
+Open `http://127.0.0.1:4173`. Ingest replaces the selected repo's contribution, not the whole workspace. Subsequent ingests remember its external input paths. The checklist preserves ownership and milestones, verifies resolved gaps on re-scan, and reopens regressions. Keep the workspace DB private: it stores graph history, checklist metadata, and local input paths. The built-in server is single-user, loopback-only by default, and should not be exposed directly to the internet.
+
+### Docker self-hosting
+
+From this repository, with Docker Compose installed:
+
+```sh
+docker compose run --rm blueprint workspace init
+docker compose run --rm blueprint workspace ingest /repo
+docker compose up --build
+```
+
+The example repo is mounted read-only at `/repo`. Set `O11Y_REPO` to another local path for both ingest and serve; the named volume at `/data` retains the workspace database. Compose maps port 4173 to the host loopback interface.
+
+## Overrides, config, and Grafana
+
+- Commit `.o11y-blueprint/blueprint.overrides.json` for journey descriptions, pins, evidence-backed manual corrections (with reasons), and dismissals. Scans never overwrite it. Generated artifacts, probes, and SQLite stay ignored.
+- `.o11y-blueprint.config.json` can declare custom detector regexes (`logs`, `metrics`, `tracing`) and layer weights (`app`, `infra`, `network`). Wrapper evidence only credits the matching signal.
+- Create a fresh scored baseline when the readiness model changes. Use `all --baseline <previous-blueprint.json>` for incremental comparisons.
+
+```sh
+node "$CLI" export grafana /path/to/app/.o11y-blueprint/blueprint.json \
+  -o /path/to/app/.o11y-blueprint/grafana/
+```
+
+Import all three Canvas dashboards. Select `DS_PROMETHEUS` and `DS_TESTDATA` for the placeholders and static tables; replace placeholder PromQL for your deployment.
+
+## Develop
+
+```sh
+node --test test/pipeline.test.js
+node skills/o11y-blueprint/scripts/cli.js all examples/checkout-platform --iac examples/checkout-platform/infra-repo --k8s-dump examples/checkout-platform/k8s-dump.json --prom-targets examples/checkout-platform/prom-targets.json
+mkdir -p ./_site
+cp examples/checkout-platform/.o11y-blueprint/report.html ./_site/index.html
+```
+
+---
+
+> Built by the team behind [jiffley.com](https://jiffley.com) - fixed-scope observability & alerting audits and self-hosted private AI setups.

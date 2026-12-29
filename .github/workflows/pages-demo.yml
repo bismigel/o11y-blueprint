@@ -1,0 +1,43 @@
+name: Pages demo
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-demo
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build offline demo
+        run: |
+          node skills/o11y-blueprint/scripts/cli.js all examples/checkout-platform --iac examples/checkout-platform/infra-repo --k8s-dump examples/checkout-platform/k8s-dump.json --prom-targets examples/checkout-platform/prom-targets.json
+          mkdir -p ./_site
+          cp examples/checkout-platform/.o11y-blueprint/report.html ./_site/index.html
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: ./_site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

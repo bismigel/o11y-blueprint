@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
-import { basename, join, resolve, sep } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { slug, lineOf } from './app.js';
 import { detectInfra, yamlDocs, field, mapping } from './infra.js';
 import { detectNetwork } from './network.js';
 const MAX_FILE = 2 * 1024 * 1024;
-const ALLOW = /\.(mjs|cjs|js|ts|tsx|jsx|py|go|ya?ml|json|tf|conf|sh|toml|md)$/i;
+const ALLOW = /\.(ya?ml|tf|conf)$/i;
+const secretName = /(?:credential|secret|^\.env)/i;
 const SKIP_DIRS = new Set(['.git', '.o11y-blueprint', 'node_modules', 'vendor', '.terraform', '.venv', 'dist', 'coverage']);
 export const sourceKeyFor = (p) => 'sha256:' + createHash('sha256').update(resolve(p)).digest('hex');
 export async function aliasFor(inputPath, used) {
@@ -18,7 +19,7 @@ async function walkExternal(dir, out) {
   let entries; try { entries = await readdir(dir, { withFileTypes: true }); } catch (e) { throw new Error(`Cannot read IaC directory ${basename(dir)}: ${e.message}`); }
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const e of entries) {
-    if (SKIP_DIRS.has(e.name)) continue;
+    if (SKIP_DIRS.has(e.name) || secretName.test(e.name)) continue;
     const p = join(dir, e.name);
     let st; try { st = await lstat(p); } catch { continue; }
     if (st.isSymbolicLink()) continue;
@@ -33,15 +34,16 @@ export async function loadIac(inputs, root) {
   if (!Array.isArray(inputs) || inputs.some(x => typeof x !== 'string' || !x)) throw new Error('scan option iac must be an array of local file or directory paths');
   let rootReal; try { rootReal = await realpath(root); } catch { rootReal = resolve(root); }
   const used = new Set(); const files = []; const aliases = [];
-  const seenReal = new Set();
+  const seenReal = new Set(), seenInputs = new Set();
   for (const input of inputs) {
     let st; try { st = await lstat(input); } catch (e) { throw new Error(`Cannot read IaC input ${basename(input)}: ${e.message}`); }
     if (st.isSymbolicLink()) continue;
     let real; try { real = await realpath(input); } catch { real = resolve(input); }
-    if (real === rootReal || real.startsWith(rootReal + sep)) continue; // already walked from app root
-    if (seenReal.has(real)) continue; seenReal.add(real);
-    const raw = st.isDirectory() ? await (async () => { const o = []; await walkExternal(real, o); return o; })() : [{ path: real, content: (await readFile(real)).toString('utf8') }];
+    if (real === rootReal) continue;
+    if (seenInputs.has(real)) continue; seenInputs.add(real);
+    if (!st.isDirectory() && (!st.isFile() || !ALLOW.test(real) || secretName.test(basename(real)))) throw new Error('IaC input must be a directory or supported manifest file');
     if (st.isFile() && st.size > MAX_FILE) throw new Error(`IaC input ${basename(input)} exceeds 2 MiB`);
+    const raw = st.isDirectory() ? await (async () => { const o = []; await walkExternal(real, o); return o; })() : [{ path: real, content: (await readFile(real)).toString('utf8') }];
     for (const f of raw) {
       if (seenReal.has(f.path)) continue; seenReal.add(f.path);
       const alias = await aliasFor(f.path, used);

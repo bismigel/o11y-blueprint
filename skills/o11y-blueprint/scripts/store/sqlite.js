@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { mkdirSync } from 'node:fs';
+import { closeSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import { reconcileWorkItems } from './reconcile.js';
 
@@ -54,7 +54,7 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL, commit_sha TEXT, overall_score NUMERIC, app_score NUMERIC, infra_score NUMERIC, network_score NUMERIC);
 CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, layer TEXT NOT NULL, service TEXT, label TEXT, zone TEXT, pos_json TEXT, pinned INTEGER NOT NULL DEFAULT 0, obs_json TEXT, source_repo TEXT, last_seen_at TEXT);
 CREATE TABLE IF NOT EXISTS edges (id TEXT PRIMARY KEY, from_id TEXT, to_id TEXT, layer TEXT, relation_type TEXT, trace_propagated INTEGER NOT NULL DEFAULT 0, network_via TEXT, last_seen_at TEXT);
-CREATE TABLE IF NOT EXISTS work_items (gap_key TEXT PRIMARY KEY, target_id TEXT, layer TEXT, severity TEXT, blast_radius TEXT, title TEXT, plain_english_why TEXT, fix_snippet TEXT, status TEXT NOT NULL DEFAULT 'open', owner TEXT NOT NULL DEFAULT '', milestone TEXT NOT NULL DEFAULT '', external_ref TEXT NOT NULL DEFAULT '', dismiss_reason TEXT NOT NULL DEFAULT '', first_seen_at TEXT, verified_at TEXT, verified_commit TEXT, regression INTEGER NOT NULL DEFAULT 0, spof INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS work_items (gap_key TEXT PRIMARY KEY, target_id TEXT, layer TEXT, severity TEXT, blast_radius REAL, title TEXT, plain_english_why TEXT, fix_snippet TEXT, status TEXT NOT NULL DEFAULT 'open', owner TEXT NOT NULL DEFAULT '', milestone TEXT NOT NULL DEFAULT '', external_ref TEXT NOT NULL DEFAULT '', dismiss_reason TEXT NOT NULL DEFAULT '', first_seen_at TEXT, verified_at TEXT, verified_commit TEXT, regression INTEGER NOT NULL DEFAULT 0, spof INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS documents (source_id TEXT PRIMARY KEY, model_json TEXT NOT NULL, inputs_json TEXT);
 CREATE TABLE IF NOT EXISTS workspace_state (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
 `;
@@ -62,7 +62,9 @@ CREATE TABLE IF NOT EXISTS workspace_state (key TEXT PRIMARY KEY, value_json TEX
 export function openWorkspace(dbPath) {
   if (typeof dbPath !== 'string' || !dbPath) throw err('dbPath is required');
   const dir = dirname(dbPath);
-  if (dir && dir !== '.') mkdirSync(dir, { recursive: true });
+  if (dir && dir !== '.') mkdirSync(dir, { recursive: true,mode:0o700 });
+  try { closeSync(openSync(dbPath,'wx',0o600)); }
+  catch (e) { if (e.code!=='EEXIST' || !lstatSync(dbPath).isFile()) throw e; }
   const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
   let db;
   try {
@@ -126,7 +128,7 @@ export function openWorkspace(dbPath) {
 
     getDocuments() {
       ensureOpen();
-      return db.prepare('SELECT source_id, model_json, inputs_json FROM documents ORDER BY source_id ASC').all().map(r => ({
+      return db.prepare('SELECT source_id, model_json, inputs_json FROM documents ORDER BY rowid ASC').all().map(r => ({
         id: r.source_id, blueprint: r.model_json ? JSON.parse(r.model_json) : null,
         inputs: r.inputs_json ? JSON.parse(r.inputs_json) : null }));
     },
@@ -144,18 +146,21 @@ export function openWorkspace(dbPath) {
       const commit = args.commit ?? args.alldata?.commit_sha ?? null;
       const alldata = scrubAbsolutePaths(structuredClone(args.alldata));
       const sourceBlueprint = args.sourceBlueprint !== undefined ? scrubAbsolutePaths(structuredClone(args.sourceBlueprint)) : alldata;
-      const inputs = args.inputs !== undefined ? scrubAbsolutePaths(structuredClone(args.inputs)) : null;
+      const inputs = args.inputs !== undefined ? structuredClone(args.inputs) : null;
       const sourceId = typeof args.sourceId === 'string' && args.sourceId ? args.sourceId : null;
       if (!sourceId) throw err('ingest requires sourceId');
-      const previous = allTasks();
-      const { rows, opened, resolved, regressions } = reconcileWorkItems(previous, alldata.gaps ?? [], { now, commit, metrics: args.metrics ?? {} });
+      let previous, rows, opened, resolved, regressions;
       // Apply persisted pins into stored blueprint if caller didn't already.
-      const pins = getState('pins', {});
-      const fused = applyPinsToBlueprint(alldata, pins);
+      let fused;
       const scores = alldata.scores ?? {};
       try {
         db.exec('BEGIN IMMEDIATE');
         try {
+          const snapshot = db.prepare('SELECT max(id) AS id FROM snapshots').get().id;
+          if (Object.hasOwn(args,'expectedSnapshot') && snapshot!==args.expectedSnapshot) throw err('workspace changed during ingest; retry');
+          previous=allTasks();
+          ({rows,opened,resolved,regressions}=reconcileWorkItems(previous,alldata.gaps ?? [],{now,commit,metrics:args.metrics ?? {}}));
+          fused=applyPinsToBlueprint(alldata,getState('pins',{}));
           setState('current', fused);
           // Upsert nodes, preserving last_seen_at when unchanged.
           for (const layer of LAYERS) for (const n of fused.layers?.[layer]?.nodes ?? []) {
@@ -224,8 +229,10 @@ export function openWorkspace(dbPath) {
       const next = rowToTask(row);
       const fields = { ...next };
       for (const [k, v] of Object.entries(patch)) fields[k] = v;
-      if (fields.status === 'resolved') { fields.verified_at = null; fields.verified_commit = null; }
-      if (fields.status !== 'waived' && !('dismiss_reason' in patch) && patch.status === 'waived') fields.dismiss_reason = fields.dismiss_reason;
+      if (fields.status==='waived' && !fields.dismiss_reason?.trim()) throw err('waiving requires a dismiss_reason');
+      if (fields.status!==row.status && (fields.status==='resolved' || row.status==='resolved')) {
+        fields.verified_at=null;fields.verified_commit=null;
+      }
       db.prepare(`UPDATE work_items SET status=?, owner=?, milestone=?, external_ref=?, dismiss_reason=?, verified_at=?, verified_commit=? WHERE gap_key=?`)
         .run(fields.status, fields.owner ?? '', fields.milestone ?? '', fields.external_ref ?? '', fields.dismiss_reason ?? '', fields.verified_at, fields.verified_commit, gapKey);
       return rowToTask(db.prepare('SELECT * FROM work_items WHERE gap_key = ?').get(gapKey));
@@ -241,11 +248,11 @@ export function openWorkspace(dbPath) {
       const canonical = { x: pos.x, y: pos.y, w: pos.w, h: pos.h };
       const pins = getState('pins', {});
       pins[id] = canonical;
-      setState('pins', pins);
-      // Update current graph + nodes table atomically.
+      // Update the pin, current graph, and nodes atomically.
       try {
         db.exec('BEGIN IMMEDIATE');
         try {
+          setState('pins',pins);
           bp.layers && LAYERS.forEach(l => { for (const n of bp.layers[l]?.nodes ?? []) if (n.id === id) { n.pos = { ...canonical }; n.pinned = true; } });
           setState('current', bp);
           db.prepare('UPDATE nodes SET pos_json = ?, pinned = 1 WHERE id = ?').run(JSON.stringify(canonical), id);

@@ -3,7 +3,7 @@
 // All node evidence lives inside obs.evidence. Config is exactly
 // .o11y-blueprint.config.json; detectors: {logs|metrics|tracing: [regex...]}.
 import { readdir, readFile, lstat } from 'node:fs/promises';
-import { join, basename } from 'node:path';
+import { join, basename, resolve } from 'node:path';
 import { detectServices, detectServiceObs, bindAlerts, kindForDest, slug } from './app.js';
 import { detectInfra } from './infra.js';
 import { detectNetwork } from './network.js';
@@ -15,16 +15,17 @@ const SKIP_DIRS = new Set(['.git', '.o11y-blueprint', 'node_modules', 'vendor', 
 const MAX_FILE = 2 * 1024 * 1024;
 const ALLOW = /\.(mjs|cjs|js|ts|tsx|jsx|py|go|ya?ml|json|tf|conf|sh|toml|md)$/i;
 const SECRET_FILE = /(^|\/)(\.env(\..*)?|.*credentials.*|.*secrets?.*|.*\.pem$|.*\.key$|.*\.p12$|.*\.pfx$|id_rsa(\..*)?|id_ed25519(\..*)?|.*\.crt$|.*\.cer$)/i;
-async function walk(root, dir, out) {
+async function walk(root, dir, out, excluded = new Set()) {
   let entries; try { entries = await readdir(join(root, dir), { withFileTypes: true }); } catch { return; }
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const e of entries) {
     if (SKIP_DIRS.has(e.name)) continue;
     const rel = dir ? `${dir}/${e.name}` : e.name;
+    if (excluded.has(resolve(root,rel))) continue;
     if (SECRET_FILE.test(rel)) continue;
     let st; try { st = await lstat(join(root, rel)); } catch { continue; }
     if (st.isSymbolicLink()) continue;
-    if (st.isDirectory()) await walk(root, rel, out);
+    if (st.isDirectory()) await walk(root, rel, out, excluded);
     else if (st.isFile() && st.size <= MAX_FILE && (ALLOW.test(e.name) || /^(?:Dockerfile|Containerfile)(?:\.[\w-]+)?$/i.test(e.name))) {
       try {
         const buf = await readFile(join(root, rel));
@@ -80,7 +81,9 @@ export async function scan(root, options = {}) {
   if (options.k8sDump !== undefined && typeof options.k8sDump !== 'string') throw new Error('scan option k8sDump must be a local file path');
   const config = await loadConfig(root);
   const detectors = compileDetectors(config || {});
-  const files = []; await walk(root, '', files);
+  const files = [];
+  const excluded=new Set((options.iac ?? []).map(p=>resolve(p)).filter(p=>p!==resolve(root)));
+  await walk(root, '', files,excluded);
   const services = detectServices(files);
   const appNodes = services.map(s => ({
     id: s.id, label: s.name, description: `${s.framework} service ${s.name}`, service: slug(s.name),
@@ -180,7 +183,7 @@ export async function scan(root, options = {}) {
   for (const e of edges) layers[layerOf.get(e.from) || 'app'].edges.push(e);
   for (const l of Object.values(layers)) { const s = new Set(); l.edges = l.edges.filter(e => s.has(e.id) ? false : (s.add(e.id), true)); }
   layout(layers);
-  const blueprint = { version: '1.0', project: (typeof config.project === 'string' && config.project) || basename(root.replace(/\/+$/, '')) || 'app', journeys: [], layers, connectivity_alerts:connectivityAlerts(files) };
+  const blueprint = { version: '1.0', project: (typeof config.project === 'string' && config.project) || basename(root.replace(/\/+$/, '')) || 'app', journeys: [], layers, connectivity_alerts:connectivityAlerts([...files,...(ext.files ?? [])]) };
   if (options.iac !== undefined || options.k8sDump !== undefined || options.promTargets !== undefined) blueprint.sources = { ...(options.iac !== undefined ? { iac: (ext.aliases || []).map(a => a.alias), iac_files: ext.counts?.iac_files ?? 0 } : {}), ...(options.k8sDump !== undefined ? { k8sDump: runtimeInfo.virtualPath, dump_items: runtimeInfo.count } : {}), ...(options.promTargets !== undefined ? { promTargets: Array.isArray(options.promTargets) ? options.promTargets.map(p => `prometheus/${basename(p)}`) : `prometheus/${basename(options.promTargets)}` } : {}) };
   if (Object.hasOwn(config,'weights')) blueprint.weights = config.weights;
   return blueprint;

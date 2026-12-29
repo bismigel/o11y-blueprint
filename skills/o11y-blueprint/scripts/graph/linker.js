@@ -26,13 +26,13 @@ export function linkBlueprint(input, overrides={}) {
   // runs_on enrichment
   for(const a of app){
     const o=nodeOv(a.id);
-    if(o && owns(o,'runs_on') && Array.isArray(o.runs_on)){ a.runs_on=[...new Set(o.runs_on.filter(id=>byId.has(id)))]; continue; }
-    if(a.runs_on?.length) continue; // preserve existing grounded runs_on
+    if(o && owns(o,'runs_on') && Array.isArray(o.runs_on)){ a.runs_on=[...new Set(o.runs_on.filter(id=>byId.get(id)?.layer==='infra'))]; a.runs_on_manual=true; continue; }
+    if(a.runs_on_manual || a.runs_on?.length) continue; // preserve existing grounded runs_on
     const ai=identityOf(a); const appLabels=ai.labels;
     const appNames=new Set([ai.name, a.id, slugify(a.label??'')].filter(Boolean).map(norm));
     const scored=[];
     for(const c of infra){
-      if(c.runtime?.type==='template') continue;
+      if(['template','external'].includes(c.runtime?.type)) continue;
       const ci=identityOf(c);
       if(!nsCompat(ai.namespace, ci.namespace)) continue;
       let score=0;
@@ -71,8 +71,8 @@ export function linkBlueprint(input, overrides={}) {
   };
   for(const e of (bp.layers?.app?.edges??[])){
     const o=edgeOv(e.id);
-    if(o && owns(o,'network_via') && Array.isArray(o.network_via)){ e.network_via=[...new Set(o.network_via.filter(id=>byId.has(id)))]; continue; }
-    if(e.network_via?.length) continue;
+    if(o && owns(o,'network_via') && Array.isArray(o.network_via)){ e.network_via=[...new Set(o.network_via.filter(id=>byId.get(id)?.layer==='network'))]; e.network_via_manual=true; continue; }
+    if(e.network_via_manual || e.network_via?.length) continue;
     const via=inferVia(e, byId.get(e.to)?.node);
     if(via.length) e.network_via=via;
   }
@@ -92,7 +92,7 @@ export function linkBlueprint(input, overrides={}) {
     }
     addArc(e.from,e.to, e.relation ?? (l==='app'?'calls':l==='network'?'routes_to':'depends_on'), l, e.id, e.evidence);
     // also via arcs for non-routes_via edges
-    if(l==='app') for(const via of e.network_via??[]) addArc(e.from, via, 'network_via','app',e.id, e.evidence);
+    if(l==='app') for(const via of e.network_via??[]) addArc(e.from, via, 'routes_via','app',e.id, e.evidence);
   }
   for(const a of app) for(const t of a.runs_on??[]) addArc(a.id,t,'runs_on','app');
   // exposed_by: infra -> network

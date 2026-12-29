@@ -8,6 +8,7 @@
 </header>
 <div class="layout">
  <main class="panel workspace">
+  <div id="pin-status" class="pin-status" role="status" aria-live="polite"></div>
   <div class="toolbar"><div id="layers" class="switcher" aria-label="Layer"></div><button id="labels">Labels: Plain</button></div>
   <div class="canvas">
    <div class="map-intro" id="map-intro"></div>
@@ -32,7 +33,10 @@
  const data=JSON.parse(document.getElementById('viewer-data').textContent), b=data.blueprint, o=data.overrides || {};
  const layers=['app','infra','network'], labels={app:'App',infra:'Infra',network:'Connectivity'}, svgNS='http://www.w3.org/2000/svg';
  o.nodes=o.nodes || {}; o.edges=o.edges || {}; o.dismissed_gaps=o.dismissed_gaps || {}; o.journeys=o.journeys || [];
- o.version ||= '1.0';
+ o.version ||= '1.0'; o.work_items ||= {};
+ const server=data.server===true && ['http:','https:'].includes(location.protocol) && location.origin!=='null';
+ const metrics=b.graph_metrics || {}, nodeMetrics=metrics.nodes || {}, blindPaths=metrics.blind_paths || [];
+ let impact=null, history=null, historyError='', pinMessage='', roadmapFilter='all', spofOnly=false;
  const gaps=b.gaps || [], scores=b.scores || {}, allNodes=layers.flatMap(l => (b.layers?.[l]?.nodes || []).map(n=>({node:n,layer:l}))), allEdges=layers.flatMap(l => (b.layers?.[l]?.edges || []).map(edge=>({edge,layer:l})));
  const connections=b.connectivity?.links || [];
  let supporting=false;
@@ -88,7 +92,7 @@
  function startTour(j){
   const steps=(j.steps || []).filter(id=>allNodes.some(x=>x.node.id===id));
   if(!steps.length)return;
-  tour={journey:j,steps,index:0,previous:{tab,layer,selected,panX,panY,scale}};
+  impact=null; tour={journey:j,steps,index:0,previous:{tab,layer,selected,panX,panY,scale}};
   tab='Journeys';tourStep(0);
   if(window.matchMedia('(max-width: 850px)').matches)$('tourbar').scrollIntoView({block:'nearest'});
   $('tourbar').focus({preventScroll:true});
@@ -115,7 +119,7 @@
   const connection=connections.find(x=>x.id===id);
   const edge=allEdges.find(x=>x.edge.id===id && (!scope || x.layer===scope));
   if(!found && !edge && !connection)return;
-  tour=null;spotlight=[];layer=scope==='network' && connection ? 'network' : (found || edge)?.layer || 'network';selected=id;tab='Inspect';
+  tour=null;impact=null;spotlight=[];layer=scope==='network' && connection ? 'network' : (found || edge)?.layer || 'network';selected=id;tab='Inspect';
   if(scope==='network' && connection)supporting=false;
   else if(found?.layer==='network')supporting=true;
   const node=found?.node || allNodes.find(x=>x.node.id===edge?.edge.from)?.node;
@@ -196,7 +200,8 @@
     g.append(t);
    }
    const limit=Math.max(7,Math.floor((w-22)/7));
-   const title=hop>=0?`${tour.steps.indexOf(n.id)+1}. ${caption}`:caption;
+   const title=hop>=0 && tour?`${tour.steps.indexOf(n.id)+1}. ${caption}`:caption;
+   if(layer!=='app' && nodeMetrics[n.id]?.spof){const badge=se('text',{x:x+w-8,y:y+14,'text-anchor':'end',class:'spof-label'});badge.textContent='SPOF';g.append(badge);}
    if(h>=16)wrapped(title,y+17,'node-title',limit,h>=48?2:1);
    if(h>=81)wrapped(n.description,y+49,'node-sub',Math.max(9,Math.floor((w-18)/5.6)),h>=100?2:1);
    if(h>=55)wrapped(layer==='infra' && n.runtime ? [n.runtime.type,n.runtime.platform].filter(Boolean).join(' · ') : n.service||n.id,y+h-10,'node-meta',Math.max(6,Math.floor((w-48)/5.8)),1);
@@ -211,7 +216,7 @@
     if(ev.key==='Enter' || ev.key===' '){ev.preventDefault();focus(n.id);}
     else if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(ev.key)){
      ev.preventDefault();moveNode(n,(ev.key==='ArrowRight'?1:ev.key==='ArrowLeft'?-1:0)*10,(ev.key==='ArrowDown'?1:ev.key==='ArrowUp'?-1:0)*10);
-     render();document.querySelector(`[data-id="${CSS.escape(n.id)}"]`)?.focus();
+     persistPin(n);render();document.querySelector(`[data-id="${CSS.escape(n.id)}"]`)?.focus();
     }
    });
    root.append(g);
@@ -250,13 +255,24 @@
   if(drag.n)moveNode(drag.n,dx/scale,dy/scale);else{panX+=dx;panY+=dy;}
   graph();
  });
- canvas.addEventListener('pointerup',()=>{const current=drag;drag=null;if(current?.n && !current.moved)focus(current.n.id);});
+ canvas.addEventListener('pointerup',()=>{const current=drag;drag=null;if(current?.n && current.moved)persistPin(current.n);else if(current?.n)focus(current.n.id);});
  canvas.addEventListener('pointercancel',()=>{drag=null;});
  canvas.addEventListener('wheel',e=>{
   e.preventDefault();const p=point(e),next=Math.max(.35,Math.min(5,scale*(e.deltaY<0?1.12:1/1.12)));
   panX=p.x-(p.x-panX)/scale*next;panY=p.y-(p.y-panY)/scale*next;scale=next;graph();
  },{passive:false});
- function renderNav(){const l=$('layers');l.replaceChildren();for(const x of layers){const v=button(labels[x],()=>{tour=null;spotlight=[];jump(x);render()});v.setAttribute('aria-pressed',String(x===layer));l.append(v)}const t=$('tabs');t.replaceChildren();for(const x of ['Overview','Journeys','Gaps','Recent Changes','Inspect']){const v=button(x,()=>{tour=null;spotlight=[];if(x==='Overview'){selected=null;fit();}tab=x;render()});v.setAttribute('role','tab');v.setAttribute('aria-selected',String(x===tab));t.append(v)}}
+ async function api(path,options){
+  const response=await fetch(path,{...options,credentials:'same-origin',redirect:'error'});
+  if(!response.ok){let message='HTTP '+response.status;try{const body=await response.json();if(typeof body?.error==='string')message=body.error;else if(typeof body?.message==='string')message=body.message}catch{}throw new Error(message)}
+  return response;
+ }
+ async function persistPin(n){
+  if(!server)return;
+  try{await api('/api/nodes/'+encodeURIComponent(n.id)+'/pin',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({pos:o.nodes[n.id].pos})});pinMessage='Pin saved.'}
+  catch(e){pinMessage='Pin not saved to server: '+e.message+'. The local pin remains available in Export Overrides.'}
+  render();
+ }
+ function renderNav(){const l=$('layers');l.replaceChildren();for(const x of layers){const v=button(labels[x],()=>{tour=null;spotlight=[];jump(x);render()});v.setAttribute('aria-pressed',String(x===layer));l.append(v)}const t=$('tabs');t.replaceChildren();for(const x of ['Overview','Journeys','Gaps','Roadmap','Recent Changes','Inspect']){const v=button(x,()=>{tour=null;spotlight=[];if(x==='Overview'){selected=null;fit();}tab=x;render()});v.setAttribute('role','tab');v.setAttribute('aria-selected',String(x===tab));t.append(v)}}
  async function copy(text){try{if(navigator.clipboard && window.isSecureContext){await navigator.clipboard.writeText(text);return}}catch{}const field=el('textarea');field.value=text;field.style.position='fixed';field.style.left='-9999px';document.body.append(field);field.select();let ok=false;try{ok=document.execCommand('copy')}catch{}field.remove();if(!ok)window.prompt('Copy this text:',text)}
  function gapCard(g,container){const card=el('section',undefined,'card');card.append(el('h3',g.title),el('div',`${g.severity || ''} · ${labels[g.layer] || ''} · impact ${g.impact ?? 0}`,'muted'),el('p',g.plain_english_why || ''),el('p',g.evidence_file ? `Evidence: ${g.evidence_file}` : ''));if(g.fix_snippet){const d=el('details');d.append(el('summary','Suggested fix'),el('pre',g.fix_snippet));card.append(d)}const actions=el('div',undefined,'actions');actions.append(button('Focus',()=>focus(g.target_id,g.layer)),button('Copy Fix Snippet',()=>copy(g.fix_snippet || '')),button('Copy Agent Prompt',()=>copy(`Fix gap ${g.id} in ${g.evidence_file || 'the owning service or manifest'}: ${g.title}\n${g.plain_english_why || ''}\nEvidence: ${g.evidence_file || ''}\n${g.fix_snippet || ''}`)));if(!isDismissed(g))actions.append(button('Mark as Covered / Dismiss',()=>{const reason=window.prompt('Reason for dismissing this gap:');if(!reason || !reason.trim())return;o.dismissed_gaps[g.id]=metadata(reason.trim());render()}));else card.append(el('p',`Dismissed: ${o.dismissed_gaps[g.id]?.reason || g.dismiss_reason || ''}`,'muted'));card.append(actions);container.append(card)}
  function inspect(c){
@@ -272,6 +288,13 @@
   if(item.description)c.append(el('p',item.description,'muted'));
   if(found){
    const detail=scores.details?.[item.id], links=allEdges.filter(x=>x.edge.from===item.id || x.edge.to===item.id);
+   const m=nodeMetrics[item.id];
+   if(found.layer!=='app' && m){
+    c.append(el('h3','Upstream impact'),el('p','Blast radius: '+(m.blast_radius ?? 'Not available')));
+    const affected=(m.upstream_journeys || []).map(id=>journeys().find(j=>j.id===id)?.name || id);
+    c.append(el('p','Affected journeys: '+(affected.join(', ') || 'None recorded'),'muted'));
+    c.append(button('Show Upstream Impact',()=>{impact={source:item.id,journeys:affected};tour=null;spotlight=(m.upstream_app_nodes || []).filter(id=>allNodes.some(x=>x.layer==='app' && x.node.id===id));selected=null;jump('app');render()}));
+   }
    const value=found.layer==='network' && b.connectivity ? null : preview().nodes[item.id];
    c.append(el('code',item.service || item.id),el('h3',value==null?'Not assessed':Math.round(value)+'/100 readiness'));
    if(found.layer==='infra' && item.runtime){
@@ -365,6 +388,8 @@
   const intro=$('map-intro'),bar=$('tourbar');
   intro.hidden=!!tour || (layer==='network' && !supporting);bar.hidden=!tour;intro.replaceChildren();bar.replaceChildren();
   if(!tour){
+   if(impact){intro.append(el('div','UPSTREAM IMPACT','eyebrow'),el('h2',labelFor(impact.source)),el('p','Affected journeys: '+(impact.journeys.join(', ') || 'None recorded')),button('Clear impact',()=>{impact=null;spotlight=[];render()}));intro.style.pointerEvents='auto';return;}
+   intro.style.pointerEvents='';
    const [title,body]=copyByLayer[layer];
    intro.append(el('div',labels[layer]+' / MAP','eyebrow'),el('h2',title),el('p',body));
    const primary=journeys().find(j=>j.steps.some(id=>allNodes.some(x=>x.node.id===id)));
@@ -418,7 +443,9 @@
     if(index===i)pick.setAttribute('aria-current','step');
     li.append(pick);list.append(li);
    }
-   c.append(list);return;
+   c.append(list);
+   if(tour.path)for(const br of tour.path.breaks || [])c.append(el('p','Break: '+[br.title,br.rule_id,br.target_id].filter(Boolean).join(' · '),'muted'));
+   return;
   }
   c.append(el('h2','Customer journeys'),el('p','Walk through what happens, one step at a time.','muted'));
   for(const j of journeys()){
@@ -429,15 +456,74 @@
    else card.append(el('p','No available steps.','muted'));
    card.append(el('p',j.steps.map(labelFor).join(' → '),'muted'));c.append(card);
   }
-  if(!b.journeys.length)c.append(el('p','Add journeys to your overrides to document customer paths.','muted'));
+  if(!(b.journeys || []).length)c.append(el('p','Add journeys to your overrides to document customer paths.','muted'));
+  if(blindPaths.length)c.append(el('h3','Blind paths'));
+  for(const path of blindPaths){
+   const card=el('section',undefined,'card'), j=journeys().find(x=>x.id===path.journey_id);
+   card.append(el('h3',(j?.name || path.journey_id || 'Journey')+' · blind path'),el('p',(path.nodes || []).map(labelFor).join(' → '),'muted'));
+   for(const br of path.breaks || [])card.append(el('p',[br.title,br.rule_id,br.target_id].filter(Boolean).join(' · ')));
+   if((path.nodes || []).some(id=>allNodes.some(x=>x.node.id===id)))card.append(button('Walk blind path',()=>{startTour({name:(j?.name || path.journey_id || 'Journey')+' · blind path',steps:path.nodes,description:'Recorded blind path and its break evidence.'});if(tour){tour.path=path;render()}}));
+   c.append(card);
+  }
+ }
+ function roadmap(c){
+  c.append(el('h2','Roadmap'),el('p',server?'Checklist changes are saved in this workspace and verified again on ingest.':'Changes are staged locally for Export Overrides and do not change scores.','muted'));
+  const status=el('p',pinMessage,'muted');status.setAttribute('role','status');c.append(status);
+  c.append(el('h3','Readiness snapshots'));
+  if(history===null)c.append(el('p',server?'Loading snapshots…':'No snapshot history in this static report.','muted'));
+  else if(!history.length)c.append(el('p',historyError || 'No snapshot history available.','muted'));
+  else{
+   const chart=se('svg',{viewBox:'0 0 300 120',role:'img','aria-label':'Overall readiness by snapshot',class:'trend'});
+   const pts=history.map((s,i)=>({x:history.length===1?150:20+i*260/(history.length-1),y:100-Math.max(0,Math.min(100,Number(s.overall_score)))*.8,s}));
+   if(pts.length>1)chart.append(se('polyline',{points:pts.map(p=>p.x+','+p.y).join(' '),fill:'none',stroke:'currentColor'}));
+   pts.forEach((p,i)=>{const circle=se('circle',{cx:p.x,cy:p.y,r:4,fill:'currentColor'}),title=se('title');title.textContent=`Snapshot ${i+1}: ${p.s.overall_score} · ${p.s.created_at || ''}`;circle.append(title);chart.append(circle)});c.append(chart);
+   const list=el('ol');history.forEach((s,i)=>list.append(el('li',`Snapshot ${i+1}: ${s.overall_score} · ${s.created_at || 'date unavailable'}`)));c.append(list);
+  }
+  const filters=el('div',undefined,'roadmap-filters'), select=el('select');select.setAttribute('aria-label','Filter by status');
+  for(const value of ['all','open','in_progress','blocked','waived','resolved']){const option=el('option',value.replaceAll('_',' '));option.value=value;option.selected=value===roadmapFilter;select.append(option)}
+  select.addEventListener('change',()=>{roadmapFilter=select.value;render()});
+  const check=el('input');check.type='checkbox';check.checked=spofOnly;check.addEventListener('change',()=>{spofOnly=check.checked;render()});const checkLabel=el('label',' SPOF only');checkLabel.prepend(check);filters.append(select,checkLabel);c.append(filters);
+  const source=Array.isArray(b.work_items)?b.work_items:gaps.map(g=>({...g,gap_key:g.id,status:g.dismissed?'waived':'open',blast_radius:g.blast_radius,spof:g.spof??nodeMetrics[g.target_id]?.spof}));
+  const items=source.map(item=>({...item,...o.work_items[item.gap_key]})).filter(item=>(roadmapFilter==='all'||item.status===roadmapFilter)&&(!spofOnly||item.spof));
+  if(!items.length)c.append(el('p','No work items match.','muted'));
+  for(const item of items){
+   const card=el('section',undefined,'card');card.append(el('h3',item.title || item.gap_key),el('p',[item.severity,labels[item.layer] || item.layer,item.blast_radius!=null?'Blast radius: '+item.blast_radius:'',item.spof?'SPOF':'',item.regression?'Regression':''].filter(Boolean).join(' · '),'muted'),el('p',item.plain_english_why || ''));
+   if(item.fix_snippet){const d=el('details');d.append(el('summary','Suggested fix'),el('pre',item.fix_snippet));card.append(d)}
+   for(const key of ['first_seen_at','verified_at','verified_commit','external_ref','dismiss_reason'])if(item[key])card.append(el('p',key.replaceAll('_',' ')+': '+item[key],'muted'));
+   const form=el('form',undefined,'roadmap-form');
+   function field(label,control){const wrap=el('label',label);wrap.append(control);form.append(wrap)}
+   const s=el('select');for(const value of ['open','in_progress','blocked','waived','resolved']){const opt=el('option',value.replaceAll('_',' '));opt.value=value;opt.selected=value===(item.status || 'open');s.append(opt)}field('Status',s);
+   const owner=el('input');owner.value=item.owner || '';owner.maxLength=200;field('Owner',owner);
+   const milestone=el('input');milestone.value=item.milestone || '';milestone.maxLength=200;field('Milestone',milestone);
+   const reason=el('input');reason.value=item.dismiss_reason || '';reason.maxLength=1000;field('Waiver reason',reason);
+   const feedback=el('p','','muted');feedback.setAttribute('role','status');const save=el('button',server?'Save to workspace':'Stage changes');save.type='submit';form.append(save,feedback);
+   form.addEventListener('submit',async ev=>{
+    ev.preventDefault();
+    if(s.value==='waived'&&!reason.value.trim()){feedback.textContent='A waiver reason is required.';return;}
+    const patch={status:s.value,owner:owner.value,milestone:milestone.value,dismiss_reason:reason.value};
+    if(!server){o.work_items[item.gap_key]=patch;feedback.textContent='Staged locally; export overrides to keep these changes.';return;}
+    save.disabled=true;
+    try {
+     const res=await api('/api/work-items/'+encodeURIComponent(item.gap_key),
+      {method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(patch)});
+     const saved=await res.json();
+     b.work_items=(b.work_items || []).map(x=>x.gap_key===saved.gap_key?saved:x);
+     feedback.textContent='Saved to workspace.';
+    } catch(e){feedback.textContent='Not saved: '+e.message;}
+    finally{save.disabled=false;}
+   });
+   card.append(form);c.append(card);
+  }
  }
  function content(){
   const c=$('content');c.replaceChildren();
   if(tab==='Overview')return overview(c);
   if(tab==='Journeys')return journeyPanel(c);
   if(tab==='Inspect')return inspect(c);
+  if(tab==='Roadmap')return roadmap(c);
   if(tab==='Gaps'){
    c.append(el('h2','Observability gaps'),el('p','Checks without coverage evidence, ranked by impact.','muted'));
+   if(blindPaths.length)c.append(button('Explore '+blindPaths.length+' blind paths',()=>{tab='Journeys';render();}));
    for(const g of activeGaps())gapCard(g,c);
    const dismissed=gaps.filter(isDismissed);
    if(dismissed.length){
@@ -494,7 +580,9 @@
   }
  }
  $('support-toggle').addEventListener('click',()=>{supporting=!supporting;render()});
- function render(){updateScore();renderNav();mapChrome();connectionBoard();graph();content();}
+ function render(){$('pin-status').textContent=pinMessage;updateScore();renderNav();mapChrome();connectionBoard();graph();content();}
+ if(server && !Array.isArray(b.work_items))api('/api/blueprint').then(r=>r.json()).then(wrapper=>{if(!Array.isArray(wrapper?.work_items))throw new Error('Invalid work item response');b.work_items=wrapper.work_items;render()}).catch(e=>{pinMessage='Work items unavailable: '+e.message;render()});
+ if(server)api('/api/history').then(r=>r.json()).then(rows=>{if(!Array.isArray(rows))throw new Error('Invalid history response');history=rows.filter(s=>s && s.overall_score!==null && Number.isFinite(Number(s.overall_score)));render()}).catch(e=>{history=[];historyError='History unavailable: '+e.message;render()});
  $('theme').addEventListener('click',()=>{document.documentElement.classList.toggle('light');$('theme').textContent=document.documentElement.classList.contains('light')?'Dark theme':'Light theme'});document.addEventListener('keydown',e=>{const form=/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);if(e.key==='Escape' && tour)endTour();else if(!form && e.key==='/'){e.preventDefault();$('search').focus()}else if(!form && tour && !e.defaultPrevented && (e.key==='ArrowLeft'||e.key==='ArrowRight')){e.preventDefault();tourStep(tour.index+(e.key==='ArrowRight'?1:-1))}});$('labels').addEventListener('click',()=>{plain=!plain;$('labels').textContent=`Labels: ${plain?'Plain':'SRE'}`;graph()});$('search').addEventListener('input',e=>{query=e.target.value.trim().toLowerCase();const results=$('results');results.replaceChildren();if(query)for(const {node,layer:l} of allNodes.filter(({node:n})=>[n.id,n.label,n.description,n.service,n.kind].some(v=>String(v || '').toLowerCase().includes(query))).slice(0,12))results.append(button(`${node.label || node.id} · ${labels[l]}`,()=>{tour=null;spotlight=[];query='';$('search').value='';results.replaceChildren();focus(node.id)}));graph()});$('zoomIn').addEventListener('click',()=>{scale=Math.min(4,scale*1.2);graph()});$('zoomOut').addEventListener('click',()=>{scale=Math.max(.3,scale/1.2);graph()});$('reset').addEventListener('click',()=>{fit();graph()});$('export').addEventListener('click',()=>{const url=URL.createObjectURL(new Blob([JSON.stringify(o,null,2)],{type:'application/json'})),a=el('a');a.href=url;a.download='blueprint.overrides.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)});$('title').textContent=b.project || 'Observability blueprint';resizeMap();render();new ResizeObserver(resizeMap).observe($('graph'));
 })();
 </script></body></html>

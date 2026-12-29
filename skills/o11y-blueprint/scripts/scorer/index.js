@@ -1,5 +1,6 @@
 import { LAYERS, located, owns, reasoned, validateBlueprint, weights } from '../schema.js';
 import { diffScores } from '../merge.js';
+import { analyzeGraph } from '../graph/analyze.js';
 import { RULES, TRACE, INFRA_HOST, INFRA_RUNTIME, LINK_CHECKS, fixFor } from './rules.js';
 
 const tierWeight = (tier) => [3,2,1][tier] ?? 1;
@@ -16,6 +17,8 @@ export function score(input, baseline) {
   const bp = structuredClone(validateBlueprint(input));
   bp.weights = weights(bp.weights);
   const nodeWeights = new Map();
+  const upstream = analyzeGraph(bp,[]).nodes;
+  const journeys = new Map(bp.journeys.map(j=>[j.id,j]));
   const app = bp.layers.app;
   const appNode = new Map(app.nodes.map(n => [n.id,n]));
   const add = (id,w) => nodeWeights.set(id, Math.max(w,nodeWeights.get(id) ?? 1));
@@ -26,6 +29,7 @@ export function score(input, baseline) {
   }
   for (const layer of LAYERS) for (const n of bp.layers[layer].nodes) add(n.id,tierWeight(n.tier));
   for (const j of bp.journeys) for (const step of j.steps) add(step,tierWeight(j.tier));
+  for (const [id,m] of Object.entries(upstream)) for (const jid of m.upstream_journeys) add(id,tierWeight(journeys.get(jid)?.tier));
   for (const n of app.nodes) {
     const w = nodeWeights.get(n.id);
     for (const infra of n.runs_on) add(infra,w);
@@ -35,7 +39,7 @@ export function score(input, baseline) {
     }
   }
   const allNodes = new Set(LAYERS.flatMap(l => bp.layers[l].nodes.map(n => n.id)));
-  const scores = { model:'runtime-connectivity-v1', overall: 0, layers: {}, nodes: {}, details: {}, links: {}, assessed: { app:0, infra:0, network:0 } };
+  const scores = { model:'directed-coverage-v1', overall: 0, layers: {}, nodes: {}, details: {}, links: {}, assessed: { app:0, infra:0, network:0 } };
   const gaps = [];
 
   // Shared gap/check bookkeeping. `present` requires explicit evidence or reason (via observed()).
@@ -117,6 +121,14 @@ export function score(input, baseline) {
         return recordCheck({ layer:'infra', target_id:n.id, target_type:'node', id, title, why,
           points: rule[1], present: observed(n.obs,id), weight, evidence: n.obs.evidence[id] ?? n.runtime?.source ?? n.source_files?.[0], fix: fixFor(rule, n) });
       });
+      if (['down','missing'].includes(n.scrape_status)) {
+        // Scrape availability is a snapshot finding, not an inferred runtime metric or a change to the scoring denominator.
+        recordCheck({layer:'infra', target_id:n.id,target_type:'node',id:'scrape_target',
+          title:n.scrape_status==='down'?'Prometheus scrape target is unhealthy':'No matching scrape target in this snapshot',
+          why:'Prometheus may not currently be collecting runtime signals for this workload.',
+          points:20,present:false,weight,evidence:n.scrape_source,
+          fix:'Check Prometheus Targets for the intended service; validate labels, ServiceMonitor, port, and scrape access.'});
+      }
       const raw = checks.reduce((sum,c) => sum+c.earned,0);
       scores.nodes[n.id] = Math.round(raw);
       scores.details[n.id] = { weight, checks };
@@ -156,8 +168,27 @@ export function score(input, baseline) {
   }
 
   scores.overall = overallWeight ? Math.round(overallSum/overallWeight) : 0;
+  bp.scores = scores;
+  bp.graph_metrics = analyzeGraph(bp,gaps);
+  const metrics = bp.graph_metrics.nodes;
+  const nodeInfo = new Map(LAYERS.flatMap(layer=>bp.layers[layer].nodes.map(n=>[n.id,{layer,n}])));
+  const connected = new Map(LAYERS.flatMap(l=>bp.layers[l].edges.map(e=>[e.id,e])));
+  for (const [id,m] of Object.entries(metrics)) if (m.spof) {
+    const {layer,n}=nodeInfo.get(id);
+    recordCheck({layer,target_id:id,target_type:'node',id:'shared_visibility_spof',title:'Shared dependency has critical observability gaps',
+      why:`This dependency affects ${m.upstream_journeys.length} journeys. Missing signals can slow incident diagnosis; this does not prove a lack of redundancy.`,
+      points:30,present:false,weight:3,evidence:n.runtime?.source ?? n.source_files?.[0],
+      fix:'Use Show Upstream Impact to review affected journeys; close the critical runtime or connection checks on this shared dependency.'});
+  }
+  for (const gap of gaps) {
+    const edge = connected.get(gap.target_id);
+    const ids = edge ? [edge.from,edge.to,...edge.network_via] : [gap.target_id];
+    gap.blast_radius = Math.max(1,...ids.map(id=>metrics[id]?.blast_radius ?? 1));
+    gap.spof = ids.some(id=>metrics[id]?.spof === true);
+    gap.impact *= gap.blast_radius;
+  }
   const severity = { critical: 3, high: 2, medium: 1 };
-  gaps.sort((a,b) => Number(!!a.dismissed)-Number(!!b.dismissed) || severity[b.severity]-severity[a.severity] || b.impact-a.impact || a.id.localeCompare(b.id));
+  gaps.sort((a,b) => Number(!!a.dismissed)-Number(!!b.dismissed) || b.impact-a.impact || severity[b.severity]-severity[a.severity] || a.id.localeCompare(b.id));
   bp.scores = scores;
   bp.gaps = gaps;
   if (baseline) scores.delta = diffScores(bp,baseline);

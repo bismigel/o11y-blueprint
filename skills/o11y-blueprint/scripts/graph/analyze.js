@@ -24,7 +24,7 @@ export function analyzeGraph(bp, gaps = bp?.gaps ?? []) {
   const journeyReachable=new Map(); // journeyId -> Set nodes
   for(const j of journeys){
     const entry=j.steps?.[0]; const seen=new Set(); if(!entry) {journeyReachable.set(j.id,seen); continue;}
-    const stack=[entry]; while(stack.length){ const id=stack.pop(); if(seen.has(id)) continue; seen.add(id); for(const a of adj.get(id)??[]) stack.push(a.to); }
+    const stack=(j.steps ?? []).filter(id=>nodeLayer.has(id)); while(stack.length){ const id=stack.pop(); if(seen.has(id)) continue; seen.add(id); for(const a of adj.get(id)??[]) stack.push(a.to); }
     journeyReachable.set(j.id,seen);
   }
   // ancestors (reverse traversal)
@@ -33,8 +33,7 @@ export function analyzeGraph(bp, gaps = bp?.gaps ?? []) {
   const gapsByTarget=new Map(); for(const g of activeGaps){ (gapsByTarget.get(g.target_id)??gapsByTarget.set(g.target_id,[]).get(g.target_id)).push(g); }
   const sevRank={critical:3,high:2,medium:1,low:0};
   const pickGap=list=>[...(list??[])].sort((a,b)=>(sevRank[b.severity]??0)-(sevRank[a.severity]??0)||String(a.id).localeCompare(String(b.id)))[0];
-  const linksById=new Map((bp?.connectivity?.links??[]).map(l=>[l.id,l]));
-  const edgeById=new Map(); for(const l of LAYERS) for(const e of bp?.layers?.[l]?.edges??[]) edgeById.set(e.id,e);
+  const links = bp?.connectivity?.links ?? [];
   function nodeBreak(id){
     const g=pickGap(gapsByTarget.get(id));
     // Only count node gaps that are independently assessed: gaps carry severity; critical/high preferred but any active gap counts.
@@ -44,17 +43,6 @@ export function analyzeGraph(bp, gaps = bp?.gaps ?? []) {
   function edgeBreak(arc){
     // Prefer an active gap on the edge.
     if(arc.edge_id){ const g=pickGap(gapsByTarget.get(arc.edge_id)); if(g) return {target_id:arc.edge_id, rule_id:g.id, title:g.title??`Broken connectivity on ${arc.edge_id}`}; }
-    const link=arc.edge_id?linksById.get(arc.edge_id):undefined;
-    if(link && (link.obs?.reachability_metrics===false || link.obs?.latency_metrics===false)) {
-      // No evidence / inapplicable: connectivity links are grounded; missing signal = break.
-      return {target_id:arc.edge_id??arc.id, rule_id:'connectivity_missing', title:`Missing connectivity signal on ${arc.edge_id??arc.id}`};
-    }
-    const e=arc.edge_id?edgeById.get(arc.edge_id):undefined;
-    if(e && e.relation!=='routes_via' && e.trace_propagated!==true && e.evidence?.link){
-      // Require grounded link evidence; unbound connections don't fabricate.
-      const ev=e.evidence.link; const located=Array.isArray(ev)?ev.length>0:typeof ev==='string'&&/:[1-9]\d*$/.test(ev);
-      if(located) return {target_id:e.id, rule_id:'trace_propagated', title:`Trace not propagated on ${e.id}`};
-    }
     return null;
   }
   const nodes={};
@@ -68,7 +56,9 @@ export function analyzeGraph(bp, gaps = bp?.gaps ?? []) {
     let spof=false;
     if((layer==='infra'||layer==='network') && upJourneys.length>=2){
       const critical=activeGaps.some(g=>g.target_id===id && g.severity==='critical');
-      const attached=[...(bp?.connectivity?.links??[])].some(l=>l.from===id||l.to===id);
+      const routedResource=['service','ingress','gateway','httproute','load-balancer','dns','nat','proxy'].includes(nodesById.get(id)?.kind);
+      const attached=links.some(l=>(l.from===id||l.to===id||(routedResource&&l.network_via?.includes(id))) &&
+        gapsByTarget.get(l.id)?.some(g=>g.layer==='network' && g.severity==='critical'));
       // Unsupported: if scores present and node has no relevant score, exclude.
       let relevant=true;
       if(bp?.scores){
@@ -84,8 +74,8 @@ export function analyzeGraph(bp, gaps = bp?.gaps ?? []) {
   // Blind paths: DFS from entrypoint only, bounded.
   const blind_paths=[];
   function isLeaf(id){
-    if((adj.get(id)??[]).length===0) return true;
     const n=nodesById.get(id);
+    if ((adj.get(id)??[]).length===0 && nodeLayer.get(id)==='infra' && n?.runtime?.type==='external') return true;
     if(n?.runtime?.type==='datastore'||n?.runtime?.type==='external') return true;
     if(['datastore','external','database','postgres','redis','mongo','mysql','kafka','sqs','queue'].includes(n?.kind)) return true;
     return false;

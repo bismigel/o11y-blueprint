@@ -1,0 +1,10 @@
+services:
+  blueprint:
+    build: .
+    ports:
+      - "127.0.0.1:4173:4173"
+    volumes:
+      - workspace:/data
+      - ${O11Y_REPO:-./examples/checkout-platform}:/repo:ro
+volumes:
+  workspace:
