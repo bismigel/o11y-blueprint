@@ -85,7 +85,7 @@ test('override persistence, stable unpinned layout, baseline diffs, and CI gate'
   assert.equal(checkout.obs.slo_defined,true);
   assert.match(checkout.obs.reasons.slo_defined,/external/);
   assert.equal(node(await generated(),'app','checkout-api').obs.slo_defined,false);
-  assert.deepEqual(node(before,'app','web-app').pos,node(after,'app','web-app').pos);
+  assert.deepEqual(node(before,'infra','infra-statefulset-pg-main').pos,node(after,'infra','infra-statefulset-pg-main').pos);
   assert.equal(node(after,'app','catalog').zone,'staging');
   assert.deepEqual((await generated()).layers.infra,oldGeneration.layers.infra);
   assert.equal(await readFile(path('blueprint.overrides.json'),'utf8'),overrides);

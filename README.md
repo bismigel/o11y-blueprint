@@ -39,6 +39,8 @@ For a trusted repository, register regex strings in `.o11y-blueprint.config.json
 }
 ```
 
+The report opens with a map and an overview. **Start here** plays a customer journey one step at a time, crossing into infrastructure or network when the journey includes those nodes. Set optional `description` and `step_notes` (a map keyed by node ID) on your journey overrides to tell that story in plain language. Use **Gaps** for remediation and **Inspect** for evidence and related components.
+
 See the [example overrides](examples/checkout-platform/.o11y-blueprint/blueprint.overrides.json) and [agent workflows](skills/o11y-blueprint/SKILL.md). The viewer and exported dashboards can contain internal names and paths, so share them only with the intended audience.
 
 ## Grafana

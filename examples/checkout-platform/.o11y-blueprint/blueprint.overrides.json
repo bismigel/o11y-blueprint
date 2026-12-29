@@ -4,6 +4,12 @@
     {
       "id": "checkout",
       "name": "Complete a purchase",
+      "description": "Follow a customer from the storefront through checkout and payment.",
+      "step_notes": {
+        "web-app": "A customer starts checkout from the storefront.",
+        "checkout-api": "Checkout coordinates the order and requests payment.",
+        "payments-api": "The payment service handles the payment request."
+      },
       "tier": 0,
       "steps": [
         "web-app",
@@ -17,6 +23,12 @@
     {
       "id": "send-receipt",
       "name": "Send a purchase receipt",
+      "description": "Follow the queued work used to send a customer receipt.",
+      "step_notes": {
+        "checkout-api": "Checkout queues receipt work after a purchase.",
+        "infra-statefulset-redis-queue": "The Redis queue holds receipt work for the worker.",
+        "notification-worker": "The worker reads the receipt job and logs simulated delivery; this sample does not actually send email."
+      },
       "tier": 1,
       "steps": [
         "checkout-api",
@@ -29,6 +41,47 @@
     }
   ],
   "nodes": {
+    "web-app": {
+      "label": "Shop and start checkout",
+      "description": "Starts checkout when the customer places an order.",
+      "pos": { "x": 140, "y": 42, "w": 180, "h": 105 },
+      "pinned": true,
+      "reason": "Label the customer entry point and place it above checkout.",
+      "updated_by": "user",
+      "updated_at": "2026-12-29T00:00:00Z"
+    },
+    "payments-api": {
+      "label": "Process payment",
+      "description": "Handles payment requests from checkout.",
+      "pos": { "x": 438, "y": 124, "w": 180, "h": 105 },
+      "pinned": true,
+      "reason": "Keep the payment branch in view next to checkout.",
+      "updated_by": "user",
+      "updated_at": "2026-12-29T00:00:00Z"
+    },
+    "notification-worker": {
+      "label": "Prepare receipts",
+      "description": "Reads queued jobs and logs simulated receipt delivery.",
+      "pos": { "x": 438, "y": 445, "w": 180, "h": 105 },
+      "pinned": true,
+      "reason": "Keep background receipt processing separate from the purchase path.",
+      "updated_by": "user",
+      "updated_at": "2026-12-29T00:00:00Z"
+    },
+    "infra-statefulset-redis-queue": {
+      "label": "Receipt queue",
+      "description": "Redis holds queued receipt work for the notification worker.",
+      "reason": "Clarify the queue's role in the receipt journey",
+      "updated_by": "user",
+      "updated_at": "2026-12-29T00:00:00Z"
+    },
+    "infra-statefulset-pg-main": {
+      "label": "Orders database",
+      "description": "Postgres stores the order records written by checkout.",
+      "reason": "Name the data store after the business records it holds.",
+      "updated_by": "user",
+      "updated_at": "2026-12-29T00:00:00Z"
+    },
     "checkout-api": {
       "label": "Complete and record customer orders",
       "description": "Orchestrates checkout, calls payments, writes the order, and queues a receipt.",

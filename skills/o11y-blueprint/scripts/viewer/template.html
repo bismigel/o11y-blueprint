@@ -1,10 +1,28 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Observability blueprint</title>
-<style>
-:root{font:14px system-ui,sans-serif;color:#24343b;background:#f2f6f5}*{box-sizing:border-box}body{margin:0}header,.toolbar,.tabs{display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}header{padding:1rem;background:#fff;border-bottom:1px solid #d9e4e1}h1{font-size:1.2rem;margin:0 auto 0 0}button,input{font:inherit}button{cursor:pointer;border:1px solid #bdcdca;background:white;color:#24343b;border-radius:6px;padding:.45rem .65rem}button[aria-pressed=true],button[aria-selected=true]{background:#dcece7;border-color:#538b79}input{padding:.45rem;border:1px solid #bdcdca;border-radius:6px}.pill{border-radius:2rem;padding:.35rem .7rem;font-weight:700}.green{background:#ccebdd}.amber{background:#ffedbd}.red{background:#f9d6d3}.layout{display:grid;grid-template-columns:minmax(0,3fr) minmax(295px,1fr);gap:1rem;padding:1rem}.panel{background:white;border:1px solid #d9e4e1;border-radius:10px;overflow:hidden}.toolbar,.tabs{padding:.7rem;border-bottom:1px solid #e1eae7}.canvas{height:65vh;min-height:350px;overflow:hidden;touch-action:none}svg{width:100%;height:100%;display:block;background:#f8fbfa}svg .node{cursor:grab}svg .node:focus{outline:none}svg .node:focus rect{stroke-width:4}svg text{font-size:12px;pointer-events:none;fill:#24343b}svg .zone{fill:#e8f0ee;stroke:#cbdcd7}svg .edge{stroke:#829a94;stroke-width:2;fill:none}svg .edge{cursor:pointer}svg .hop{stroke:#2d805f;stroke-width:4}svg .hop.broken{stroke:#b33939}svg .bubble{cursor:pointer}svg .ghost{cursor:pointer}svg .broken{stroke:#b33939;stroke-dasharray:7 5}aside{max-height:80vh;overflow:auto}.content{padding:1rem}.card{border-bottom:1px solid #e0e9e6;padding:.8rem 0}.card h3{font-size:1rem;margin:0 0 .3rem}.muted{color:#5e736d}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f6f5;padding:.6rem}.actions{display:flex;flex-wrap:wrap;gap:.4rem;margin:.5rem 0}details{margin-top:.7rem}a{color:#286a59}@media(max-width:800px){.layout{grid-template-columns:1fr}aside{max-height:none}.canvas{height:50vh}}
-</style></head><body>
-<header><h1 id="title"></h1><span id="score" class="pill"></span><span id="delta" class="muted"></span><button id="export">Export Overrides</button></header>
-<div class="layout"><main class="panel"><div class="toolbar" id="layers"></div><div class="toolbar"><label>Search <input id="search" type="search"></label><button id="labels">Labels: Plain</button><button id="zoomIn" aria-label="Zoom in">+</button><button id="zoomOut" aria-label="Zoom out">−</button><button id="reset">Reset view</button><span class="muted">Drag nodes to pin; drag background to pan. Arrow keys move focused nodes.</span></div><div class="canvas"><svg id="graph" viewBox="0 0 1000 1000" role="group" aria-label="Blueprint graph"><defs><pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse"><path d="M0 8L8 0" stroke="#c6d5d1" stroke-width="2"/></pattern></defs><g id="viewport"></g></svg></div></main><aside class="panel"><div class="tabs" id="tabs" role="tablist"></div><div class="content" id="content"></div></aside></div>
+<style>/*__VIEWER_STYLE__*/</style></head><body>
+<header class="top">
+ <div class="brand"><span class="brand-mark" aria-hidden="true">◈</span><div><p>OBSERVABILITY BLUEPRINT</p><h1 id="title"></h1></div></div>
+ <div class="search-wrap"><label for="search" class="sr-only">Find a component</label><input id="search" type="search" placeholder="Find a component"><kbd aria-hidden="true">/</kbd><div id="results" class="search-results"></div></div>
+ <div class="utilities"><span id="score" class="pill"></span><span id="delta" class="delta"></span><button id="theme">Light theme</button><button id="export">Export Overrides</button></div>
+</header>
+<div class="layout">
+ <main class="panel workspace">
+  <div class="toolbar"><div id="layers" class="switcher" aria-label="Layer"></div><button id="labels">Labels: Plain</button></div>
+  <div class="canvas">
+   <div class="map-intro" id="map-intro"></div>
+   <div class="tourbar" id="tourbar" aria-live="polite" hidden></div>
+   <svg id="graph" viewBox="0 0 1000 680" role="group" aria-label="Blueprint graph">
+    <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 1 L 9 5 L 0 9 z" fill="context-stroke"/></marker>
+    <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse"><path d="M0,6L6,0" class="hatch-line"/></pattern></defs>
+    <g id="viewport"></g>
+   </svg>
+   <div class="map-controls"><button id="zoomOut" aria-label="Zoom out">−</button><button id="reset">Fit map</button><button id="zoomIn" aria-label="Zoom in">+</button></div>
+   <div class="map-key"><span class="key-wire"></span> Connection <span class="key-wire missing"></span> Visibility gap <span class="key-dot"></span> Linked critical gap</div>
+  </div>
+ </main>
+ <aside class="panel drawer" id="drawer" aria-label="Details"><div class="tabs" id="tabs" role="tablist"></div><div class="content" id="content"></div></aside>
+</div>
 <script id="viewer-data" type="application/json">/*__VIEWER_DATA__*/</script>
 <script>
 'use strict';
@@ -14,32 +32,86 @@
  o.nodes=o.nodes || {}; o.edges=o.edges || {}; o.dismissed_gaps=o.dismissed_gaps || {}; o.journeys=o.journeys || [];
  o.version ||= '1.0';
  const gaps=b.gaps || [], scores=b.scores || {}, allNodes=layers.flatMap(l => (b.layers?.[l]?.nodes || []).map(n=>({node:n,layer:l}))), allEdges=layers.flatMap(l => (b.layers?.[l]?.edges || []).map(edge=>({edge,layer:l})));
- let layer='app', tab='Journeys', selected=null, spotlight=[], plain=true, query='', scale=1, panX=0, panY=0, drag=null;
+ let layer='app', tab='Overview', selected=null, spotlight=[], plain=true, query='', scale=1, panX=0, panY=0, drag=null, tour=null, viewH=680;
  const $=id=>document.getElementById(id), el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=String(text);if(cls)e.className=cls;return e}, se=(tag,attrs={})=>{const e=document.createElementNS(svgNS,tag);Object.entries(attrs).forEach(([k,v])=>e.setAttribute(k,String(v)));return e};
  const button=(text,fn)=>{const e=el('button',text);e.type='button';e.addEventListener('click',fn);return e};
  const metadata=reason=>({reason,updated_by:'user',updated_at:new Date().toISOString()});
  const isDismissed=g=>Boolean(g.dismissed || Object.prototype.hasOwnProperty.call(o.dismissed_gaps,g.id));
  const activeGaps=()=>gaps.filter(g=>!isDismissed(g));
- const color=n=>n>=85?'#3d9471':n>=60?'#d49b2e':'#c14b47';
+ const color=n=>n>=85?'var(--good)':n>=60?'var(--amber)':'var(--text)';
  function preview(){
   const details=scores.details || {}, values={}, weighted={};
   for(const l of layers){let sum=0, weight=0;for(const n of b.layers?.[l]?.nodes || []){const d=details[n.id];if(!d)continue;const w=Number(d.weight)||0;let earned=0,points=0;for(const c of d.checks || []){points+=Number(c.points)||0;earned+=Object.prototype.hasOwnProperty.call(o.dismissed_gaps,c.gap_id)?Number(c.points)||0:Number(c.earned)||0}const v=points?100*earned/points:0;values[n.id]=v;sum+=v*w;weight+=w}weighted[l]=weight?sum/weight:0}
   let total=0,weight=0;for(const l of layers){const w=Number(b.weights?.[l])||0;if((b.layers?.[l]?.nodes || []).length && w>0){total+=weighted[l]*w;weight+=w}}
   return {nodes:values,layers:weighted,overall:weight?Math.round(total/weight):0};
  }
- function updateScore(){const p=preview(), hasDetails=Object.keys(scores.details || {}).length>0, v=hasDetails?p.overall:(scores.overall ?? 0);$('score').textContent=`Score ${v}`;$('score').className='pill '+(v>=85?'green':v>=60?'amber':'red');const d=scores.delta?.overall;$('delta').textContent=typeof d==='number'?`Change ${d>0?'+':''}${d}`:''}
+ function updateScore(){const p=preview(), hasDetails=Object.keys(scores.details || {}).length>0, v=hasDetails?p.overall:(scores.overall ?? 0);$('score').textContent=`Readiness ${v}`;$('score').className='pill '+(v>=85?'green':v>=60?'amber':'red');const d=scores.delta?.overall;$('delta').textContent=d?`${d>0?'+':''}${d} pts`:''}
  function position(n){
   const override=Object.hasOwn(o.nodes,n.id) ? o.nodes[n.id] : null;
   return override?.pinned && override.pos ? override.pos : n.pos;
  }
- function jump(next){layer=next;panX=panY=0;scale=1;}
+ function geometry(){
+  const ns=b.layers[layer].nodes, es=b.layers[layer].edges, positions=new Map(ns.map(n=>[n.id,position(n)])), ghosts=new Map();
+  const right=Math.max(0,...ns.map(n=>position(n).x+position(n).w));
+  for(const edge of es){
+   const source=positions.get(edge.from), ext=allNodes.find(x=>x.node.id===edge.to);
+   if(!source || positions.has(edge.to) || !ext)continue;
+   const y=Math.max(20,source.y+source.h/2-19)+(ghosts.size*52);
+   const ghost={...ext.node,layer:ext.layer,pos:{x:right+74,y,w:134,h:39}};
+   ghosts.set(edge.to,ghost);positions.set(edge.to,ghost.pos);
+  }
+  return {ns,es,positions,ghosts};
+ }
+ function fit(){
+  const {positions}=geometry();
+  if(!positions.size){scale=1;panX=panY=0;return;}
+  const ps=[...positions.values()];
+  const x=Math.min(...ps.map(p=>p.x)), y=Math.min(...ps.map(p=>p.y));
+  const X=Math.max(...ps.map(p=>p.x+p.w)),Y=Math.max(...ps.map(p=>p.y+p.h));
+  const header=viewH>720?165:115, margin=44;
+  scale=Math.max(.12,Math.min(1.6,(1000-2*margin)/(X-x),(viewH-header-52)/(Y-y)));
+  panX=500-(x+X)/2*scale;
+  panY=(viewH+header-52)/2-(y+Y)/2*scale;
+ }
+ function resizeMap(){
+  const {width,height}=$('graph').getBoundingClientRect();
+  if(width && height)viewH=Math.max(300,1000*height/width);
+  $('graph').setAttribute('viewBox','0 0 1000 '+viewH);
+  fit();graph();
+ }
+ function jump(next){layer=next;fit();}
+ const journeys=()=>[...(b.journeys || [])].sort((a,z)=>String(a.tier).localeCompare(String(z.tier),undefined,{numeric:true}));
+ function startTour(j){
+  const steps=(j.steps || []).filter(id=>allNodes.some(x=>x.node.id===id));
+  if(!steps.length)return;
+  tour={journey:j,steps,index:0,previous:{tab,layer,selected,panX,panY,scale}};
+  tab='Journeys';tourStep(0);
+  if(window.matchMedia('(max-width: 850px)').matches)$('tourbar').scrollIntoView({block:'nearest'});
+  $('tourbar').focus({preventScroll:true});
+ }
+ function tourStep(index){
+  if(!tour)return;
+  tour.index=Math.max(0,Math.min(tour.steps.length-1,index));
+  const id=tour.steps[tour.index], found=allNodes.find(x=>x.node.id===id);
+  spotlight=tour.steps.slice(Math.max(0,tour.index-1),tour.index+2);
+  selected=id;
+  if(found.layer!==layer)jump(found.layer);
+  render();
+ }
+ function endTour(){
+  if(!tour)return;
+  ({tab,layer,selected,panX,panY,scale}=tour.previous);
+  tour=null;spotlight=[];
+  render();
+  $('start-tour')?.focus({preventScroll:true});
+ }
  function focus(id){
   const found=allNodes.find(x=>x.node.id===id);
   const edge=allEdges.find(x=>x.edge.id===id);
   if(!found && !edge)return;
-  layer=(found || edge).layer;selected=id;tab='Inspect';
+  tour=null;spotlight=[];layer=(found || edge).layer;selected=id;tab='Inspect';
   const node=found?.node || allNodes.find(x=>x.node.id===edge?.edge.from)?.node;
-  if(node){const p=position(node);scale=1.6;panX=500-(p.x+p.w/2)*scale;panY=500-(p.y+p.h/2)*scale;}
+  if(node){const p=position(node);scale=1.6;panX=500-(p.x+p.w/2)*scale;panY=viewH*.53-(p.y+p.h/2)*scale;}
   render();
  }
  function relatedGaps(n){
@@ -50,7 +122,8 @@
  }
  function graph(){
   const root=$('viewport');root.replaceChildren();root.setAttribute('transform',`translate(${panX} ${panY}) scale(${scale})`);
-  const ns=b.layers[layer].nodes, es=b.layers[layer].edges, positions=new Map(ns.map(n=>[n.id,position(n)]));
+  const {ns,es,positions,ghosts}=geometry();
+  if(!ns.length){const msg=se('text',{x:500,y:viewH/2,'text-anchor':'middle'});msg.textContent='No components discovered in this layer.';root.append(msg);return;}
   const zones=new Map();
   for(const n of ns){
    if(!n.zone)continue;
@@ -59,33 +132,31 @@
   }
   for(const [name,z] of zones){
    root.append(se('rect',{x:z.x-12,y:z.y-22,width:z.r-z.x+24,height:z.b-z.y+34,rx:12,class:'zone'}));
-   const t=se('text',{x:z.x,y:z.y-7});t.textContent=name;root.append(t);
+   const t=se('text',{x:z.x,y:z.y-7,class:'zone-caption'});t.textContent=name.toUpperCase();root.append(t);
   }
-  const ghosts=new Map();
-  for(const edge of es){
-   const a=positions.get(edge.from);
-   if(!a || positions.has(edge.to))continue;
-   const ext=allNodes.find(x=>x.node.id===edge.to);
-   if(!ext)continue;
-   const y=Math.min(956,30+ghosts.size*48);
-   ghosts.set(edge.to,{...ext.node,pos:{x:870,y,w:124,h:34}});
-   positions.set(edge.to,ghosts.get(edge.to).pos);
-  }
+
   for(const e of es){
    const p=positions.get(e.from),q=positions.get(e.to);
    if(!p||!q)continue;
-   const x=p.x+p.w/2,y=p.y+p.h/2,X=q.x+q.w/2,Y=q.y+q.h/2;
-   const dismissedTrace=isDismissed({id:`app:${e.id}:trace_propagated`});
-   const broken=layer==='app' && ((!e.trace_propagated&&!dismissedTrace) || !e.network_via?.length);
-   const hop=spotlight.some((id,i)=>id===e.from && spotlight[i+1]===e.to);
-   const line=se('line',{x1:x,y1:y,x2:X,y2:Y,class:'edge'+(broken?' broken':'')+(hop?' hop':'')});
-   line.addEventListener('click',()=>focus(e.id));root.append(line);
-   if(broken){const t=se('text',{x:(x+X)/2,y:(y+Y)/2});t.textContent='✕';root.append(t);}
+   const dx=q.x+q.w/2-p.x-p.w/2,dy=q.y+q.h/2-p.y-p.h/2, vertical=Math.abs(dx)<Math.min(p.w,q.w)*.55;
+   const x=vertical?p.x+p.w/2:dx>=0?p.x+p.w:p.x, X=vertical?q.x+q.w/2:dx>=0?q.x:q.x+q.w;
+   const y=vertical?(dy>=0?p.y+p.h:p.y):p.y+p.h/2, Y=vertical?(dy>=0?q.y:q.y+q.h):q.y+q.h/2;
+   const midX=(x+X)/2,midY=(y+Y)/2;
+   const d=vertical?`M${x},${y} C${x},${midY} ${X},${midY} ${X},${Y}`:`M${x},${y} C${midX},${y} ${midX},${Y} ${X},${Y}`;
+   const broken=layer==='app' && ((!e.trace_propagated&&!isDismissed({id:`app:${e.id}:trace_propagated`})) || !e.network_via?.length);
+   const hop=!!tour && tour.steps[tour.index]===e.from && tour.steps[tour.index+1]===e.to;
+   const opacity=tour && !hop ? .16 : selected && !tour && ![e.from,e.to,e.id].includes(selected) ? .34 : 1;
+   const line=se('path',{d,class:'edge'+(broken?' broken':'')+(hop?' hop':''),'marker-end':'url(#arrow)',opacity});
+   const hit=se('path',{d,fill:'none',stroke:'transparent','stroke-width':12,tabindex:tour?-1:0,role:'button','aria-label':`Connection from ${e.from} to ${e.to}`,style:'cursor:pointer'});
+   hit.addEventListener('click',()=>focus(e.id));hit.addEventListener('keydown',ev=>{if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();focus(e.id);}});
+   root.append(line,hit,se('circle',{cx:x,cy:y,r:3,class:'port',opacity}),se('circle',{cx:X,cy:Y,r:3,class:'port',opacity}));
+   if(broken){const t=se('text',{x:midX,y:midY+4,class:'break-mark','text-anchor':'middle',opacity});t.textContent='×';root.append(t);}
   }
   for(const [id,n] of ghosts){
    const {x,y,w,h}=n.pos, group=se('g',{class:'ghost',tabindex:0,role:'button','aria-label':n.label});
-   group.append(se('rect',{x,y,width:w,height:h,rx:6,fill:'#eff5f3',stroke:'#63857a','stroke-dasharray':'3 3'}));
-   const t=se('text',{x:x+5,y:y+21});t.textContent=n.service+' ↗';group.append(t);
+   group.append(se('rect',{x,y,width:w,height:h,rx:7,class:'node-box','stroke-dasharray':'3 3'}));
+   if(tour&&!spotlight.includes(id))group.setAttribute('opacity','.23');
+   const t=se('text',{x:x+8,y:y+15,class:'node-title'});const name=n.label || n.service;t.textContent=name.length>17?name.slice(0,16)+'…':name;const tip=se('title');tip.textContent=name;group.append(tip);const sub=se('text',{x:x+8,y:y+30,class:'node-meta'});sub.textContent=labels[n.layer]+' ↗';group.append(t,sub);
    group.addEventListener('click',()=>focus(id));group.addEventListener('keydown',e=>{if(e.key==='Enter')focus(id);});root.append(group);
   }
   const scoresNow=preview();
@@ -94,14 +165,39 @@
    const matched=!query || [n.id,n.label,n.description,n.service,n.kind].some(v=>String(v || '').toLowerCase().includes(query));
    const hop=spotlight.indexOf(n.id);
    const g=se('g',{class:'node',tabindex:0,role:'button','aria-label':`${n.label}, score ${Math.round(score)}`,opacity:matched && (!spotlight.length || hop>=0)?1:.22,'data-id':n.id});
-   const instrumented=Object.entries(n.obs || {}).some(([k,v])=>!['cardinality_safe','cardinality_risk'].includes(k) && v===true);
+
+   const instrumented=Object.entries(n.obs || {}).some(([k,v])=>!['cardinality_safe','cardinality_risk'].includes(k)&&v===true);
    const improved=(scores.delta?.improved_nodes || []).includes(n.id);
-   g.append(se('rect',{x,y,width:w,height:h,rx:7,fill:instrumented?(improved?'#e4f5e8':'white'):'url(#hatch)',stroke:color(score),'stroke-width':selected===n.id?4:2}));
+   const active=selected===n.id;
+   g.append(se('rect',{x,y,width:w,height:h,rx:9,class:'node-box'+(active?' active':'')+(improved?' improved':'')}));
+   if(!instrumented)g.append(se('rect',{x,y,width:w,height:h,rx:9,fill:'url(#hatch)','pointer-events':'none'}));
    const caption=(plain?n.label:`${n.service} · ${n.kind}`) || n.id;
-   const t=se('text',{x:x+6,y:y+17});
-   t.textContent=(hop>=0?`${hop+1}. `:'')+(caption.length>Math.max(9,Math.floor(w/7))?caption.slice(0,Math.max(8,Math.floor(w/7)-1))+'…':caption);
-   const tooltip=se('title');tooltip.textContent=caption;g.append(t,tooltip);
-   if(improved){const badge=se('text',{x:x+6,y:y+34});badge.textContent='↑ Improved';g.append(badge);}
+   function wrapped(text,yy,cls,limit,maxLines){
+    const lines=[];
+    let line='';
+    for(const word of String(text || '').trim().split(/\s+/)){
+     if(line && (line+' '+word).length>limit){lines.push(line);line=word;}
+     else line=(line+' '+word).trim();
+    }
+    if(line)lines.push(line);
+    const t=se('text',{x:x+10,y:yy,class:cls});
+    for(const [i,l] of lines.slice(0,maxLines).entries()){
+     const part=se('tspan',{x:x+10,dy:i?14:0});
+     part.textContent=l.length>limit||(i===maxLines-1&&lines.length>maxLines)?l.slice(0,limit-1)+'…':l;
+     t.append(part);
+    }
+    g.append(t);
+   }
+   const limit=Math.max(7,Math.floor((w-22)/7));
+   const title=hop>=0?`${tour.steps.indexOf(n.id)+1}. ${caption}`:caption;
+   if(h>=16)wrapped(title,y+17,'node-title',limit,h>=48?2:1);
+   if(h>=81)wrapped(n.description,y+49,'node-sub',Math.max(9,Math.floor((w-18)/5.6)),h>=100?2:1);
+   if(h>=55)wrapped(n.service||n.id,y+h-10,'node-meta',Math.max(6,Math.floor((w-48)/5.8)),1);
+   if(h>=50&&w>=85){
+    const badge=se('text',{x:x+w-10,y:y+h-10,'text-anchor':'end',style:`fill:${color(score)};font-weight:650;font-size:11px`});
+    badge.textContent=(improved?'↑ ':'')+Math.round(score);g.append(badge);
+   }
+   const tooltip=se('title');tooltip.textContent=[caption,n.description,n.service].filter(Boolean).join(' · ');g.append(tooltip);
    g.addEventListener('click',()=>focus(n.id));
    g.addEventListener('pointerdown',ev=>startDrag(ev,n));
    g.addEventListener('keydown',ev=>{
@@ -114,7 +210,7 @@
    root.append(g);
    const related=relatedGaps(n);
    if(related.length){
-    const dot=se('circle',{cx:x+w-9,cy:y+8,r:6,fill:'#a84c2d',class:'bubble',tabindex:0,role:'button','aria-label':'Jump to critical linked gap'});
+    const dot=se('circle',{cx:x+w-9,cy:y+8,r:4.5,class:'bubble',tabindex:0,role:'button','aria-label':'Jump to critical linked gap'});
     const tip=se('title');tip.textContent=related.map(g=>g.title).join('; ');dot.append(tip);
     dot.addEventListener('click',()=>focus(related[0].target_id));
     dot.addEventListener('keydown',e=>{if(e.key==='Enter')focus(related[0].target_id);});root.append(dot);
@@ -136,7 +232,7 @@
   drag={n,at:point(e),moved:false};canvas.setPointerCapture(e.pointerId);
  }
  canvas.addEventListener('pointerdown',e=>{
-  if(e.button!==0 || e.target.closest('.node,.edge,.bubble,.ghost'))return;
+  if(e.button!==0 || e.target.closest('.node,.edge,.bubble,.ghost,[tabindex]'))return;
   drag={at:point(e),moved:false};canvas.setPointerCapture(e.pointerId);
  });
  canvas.addEventListener('pointermove',e=>{
@@ -153,12 +249,168 @@
   e.preventDefault();const p=point(e),next=Math.max(.35,Math.min(5,scale*(e.deltaY<0?1.12:1/1.12)));
   panX=p.x-(p.x-panX)/scale*next;panY=p.y-(p.y-panY)/scale*next;scale=next;graph();
  },{passive:false});
- function renderNav(){const l=$('layers');l.replaceChildren();for(const x of layers){const v=button(labels[x],()=>{jump(x);render()});v.setAttribute('aria-pressed',String(x===layer));l.append(v)}const t=$('tabs');t.replaceChildren();for(const x of ['Journeys','Gaps','Recent Changes','Inspect']){const v=button(x,()=>{tab=x;render()});v.setAttribute('role','tab');v.setAttribute('aria-selected',String(x===tab));t.append(v)}}
+ function renderNav(){const l=$('layers');l.replaceChildren();for(const x of layers){const v=button(labels[x],()=>{tour=null;spotlight=[];jump(x);render()});v.setAttribute('aria-pressed',String(x===layer));l.append(v)}const t=$('tabs');t.replaceChildren();for(const x of ['Overview','Journeys','Gaps','Recent Changes','Inspect']){const v=button(x,()=>{tour=null;spotlight=[];if(x==='Overview'){selected=null;fit();}tab=x;render()});v.setAttribute('role','tab');v.setAttribute('aria-selected',String(x===tab));t.append(v)}}
  async function copy(text){try{if(navigator.clipboard && window.isSecureContext){await navigator.clipboard.writeText(text);return}}catch{}const field=el('textarea');field.value=text;field.style.position='fixed';field.style.left='-9999px';document.body.append(field);field.select();let ok=false;try{ok=document.execCommand('copy')}catch{}field.remove();if(!ok)window.prompt('Copy this text:',text)}
- function gapCard(g,container){const card=el('section',undefined,'card');card.append(el('h3',g.title),el('div',`${g.severity || ''} · ${g.layer || ''} · impact ${g.impact ?? 0}`,'muted'),el('p',g.plain_english_why || ''),el('p',g.evidence_file ? `Evidence: ${g.evidence_file}` : ''));if(g.fix_snippet)card.append(el('pre',g.fix_snippet));const actions=el('div',undefined,'actions');actions.append(button('Focus',()=>focus(g.target_id)),button('Copy Fix Snippet',()=>copy(g.fix_snippet || '')),button('Copy Agent Prompt',()=>copy(`Fix gap ${g.id} in ${g.evidence_file || 'the owning service or manifest'}: ${g.title}\n${g.plain_english_why || ''}\nEvidence: ${g.evidence_file || ''}\n${g.fix_snippet || ''}`)));if(!isDismissed(g))actions.append(button('Mark as Covered / Dismiss',()=>{const reason=window.prompt('Reason for dismissing this gap:');if(!reason || !reason.trim())return;o.dismissed_gaps[g.id]=metadata(reason.trim());render()}));else card.append(el('p',`Dismissed: ${o.dismissed_gaps[g.id]?.reason || g.dismiss_reason || ''}`,'muted'));card.append(actions);container.append(card)}
- function inspect(c){if(!selected){c.append(el('p','Select a node or edge to inspect it.'));return}const found=allNodes.find(x=>x.node.id===selected), edge=allEdges.find(x=>x.edge.id===selected);if(!found && !edge){c.append(el('p','Selection not found.'));return}const item=found?.node || edge.edge;c.append(el('h2',item.label || item.id),el('p',item.description || ''),el('p',`ID: ${item.id}`,'muted'));if(found){const detail=scores.details?.[item.id];if(detail){c.append(el('h3',`Score breakdown · weight ${detail.weight}`));for(const check of detail.checks || [])c.append(el('p',`${check.title}: ${Object.prototype.hasOwnProperty.call(o.dismissed_gaps,check.gap_id)?check.points:check.earned} / ${check.points}`))}c.append(el('h3','Evidence'));for(const [signal,reason] of Object.entries(item.obs?.reasons || {}))c.append(el('p',`${signal} (human override): ${reason}`));for(const [signal,ev] of Object.entries(item.obs?.evidence || {}))c.append(el('p',`${signal}: ${Array.isArray(ev)?ev.join(', '):ev}`));const links=allEdges.filter(x=>x.edge.from===item.id || x.edge.to===item.id);c.append(el('h3','Upstream / downstream'));for(const x of links){const other=x.edge.from===item.id?x.edge.to:x.edge.from;c.append(button(`${x.edge.from===item.id?'Downstream':'Upstream'}: ${other}`,()=>focus(other)))}const related=[...(item.runs_on || []),...links.flatMap(x=>x.edge.network_via || [])];if(related.length)c.append(el('h3','Related layers'));for(const id of new Set(related))c.append(button(id,()=>focus(id)))}else{c.append(el('p',`${item.from} → ${item.to} · ${item.protocol || ''}`));for(const [k,v] of Object.entries(item.evidence || {}))c.append(el('p',`${k}: ${v}`));c.append(button(item.from,()=>focus(item.from)),button(item.to,()=>focus(item.to)));for(const id of item.network_via || [])c.append(button(id,()=>focus(id)))}for(const g of gaps.filter(g=>g.target_id===selected))gapCard(g,c)}
- function content(){const c=$('content');c.replaceChildren();if(tab==='Inspect'){inspect(c);return}if(tab==='Gaps'){const sorted=[...gaps].sort((a,z)=>(z.impact || 0)-(a.impact || 0));for(const g of sorted.filter(g=>!isDismissed(g)))gapCard(g,c);const dismissed=sorted.filter(isDismissed);if(dismissed.length){const d=el('details'),s=el('summary',`Dismissed (with reason) · ${dismissed.length}`);d.append(s);for(const g of dismissed)gapCard(g,d);c.append(d)}if(!sorted.length)c.append(el('p','No gaps.'));return}if(tab==='Journeys'){c.append(button('Clear spotlight',()=>{spotlight=[];graph()}));for(const j of [...(b.journeys || [])].sort((a,z)=>String(a.tier).localeCompare(String(z.tier),undefined,{numeric:true}))){const card=el('section',undefined,'card');card.append(el('h3',j.name),el('p',`Tier: ${j.tier}`,'muted'),button('Spotlight journey',()=>{spotlight=[...(j.steps || [])];const first=allNodes.find(x=>x.node.id===spotlight[0]);if(first)jump(first.layer);render()}));const list=el('ol');for(const id of j.steps || []){const li=el('li');li.append(button(allNodes.find(x=>x.node.id===id)?.node.label || id,()=>focus(id)));list.append(li)}card.append(list);c.append(card)}if(!(b.journeys || []).length)c.append(el('p','No journeys.'));return}const delta=scores.delta;if(!delta){c.append(el('p','No recent changes.'));return}for(const [name,value] of Object.entries({overall:delta.overall,...delta.layers}))c.append(el('p',`${name}: ${value>0?'+':''}${value}`));for(const k of ['resolved_gaps','new_gaps','changed_nodes','improved_nodes','regressed_nodes','added_nodes','removed_nodes']){c.append(el('h3',k.replaceAll('_',' ')));for(const id of delta[k] || []){const target=gaps.find(g=>g.id===id)?.target_id || id;c.append(button(id,()=>focus(target)))}}}
- function render(){updateScore();renderNav();graph();content()}
- $('labels').addEventListener('click',()=>{plain=!plain;$('labels').textContent=`Labels: ${plain?'Plain':'SRE'}`;graph()});$('search').addEventListener('input',e=>{query=e.target.value.toLowerCase();graph()});$('zoomIn').addEventListener('click',()=>{scale=Math.min(4,scale*1.2);graph()});$('zoomOut').addEventListener('click',()=>{scale=Math.max(.3,scale/1.2);graph()});$('reset').addEventListener('click',()=>{scale=1;panX=panY=0;graph()});$('export').addEventListener('click',()=>{const url=URL.createObjectURL(new Blob([JSON.stringify(o,null,2)],{type:'application/json'})),a=el('a');a.href=url;a.download='blueprint.overrides.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)});$('title').textContent=b.project || 'Observability blueprint';render();
+ function gapCard(g,container){const card=el('section',undefined,'card');card.append(el('h3',g.title),el('div',`${g.severity || ''} · ${g.layer || ''} · impact ${g.impact ?? 0}`,'muted'),el('p',g.plain_english_why || ''),el('p',g.evidence_file ? `Evidence: ${g.evidence_file}` : ''));if(g.fix_snippet){const d=el('details');d.append(el('summary','Suggested fix'),el('pre',g.fix_snippet));card.append(d)}const actions=el('div',undefined,'actions');actions.append(button('Focus',()=>focus(g.target_id)),button('Copy Fix Snippet',()=>copy(g.fix_snippet || '')),button('Copy Agent Prompt',()=>copy(`Fix gap ${g.id} in ${g.evidence_file || 'the owning service or manifest'}: ${g.title}\n${g.plain_english_why || ''}\nEvidence: ${g.evidence_file || ''}\n${g.fix_snippet || ''}`)));if(!isDismissed(g))actions.append(button('Mark as Covered / Dismiss',()=>{const reason=window.prompt('Reason for dismissing this gap:');if(!reason || !reason.trim())return;o.dismissed_gaps[g.id]=metadata(reason.trim());render()}));else card.append(el('p',`Dismissed: ${o.dismissed_gaps[g.id]?.reason || g.dismiss_reason || ''}`,'muted'));card.append(actions);container.append(card)}
+ function inspect(c){
+  const found=allNodes.find(x=>x.node.id===selected), edge=allEdges.find(x=>x.edge.id===selected);
+  if(!found && !edge){
+   c.append(el('h2','Choose a component'),el('p','Select a card or connection to inspect its readiness and evidence.','muted'));return;
+  }
+  const item=found?.node || edge.edge, section=el('details');
+  section.append(el('summary','Source and evidence'));
+  const link=(id,text)=>{const b=button(text,()=>focus(id));b.title=id;return b;};
+  c.append(el('div',found?labels[found.layer]+' / '+item.kind:'CONNECTION','eyebrow'),
+   el('h2',item.label || labelFor(item.from)+' → '+labelFor(item.to)));
+  if(item.description)c.append(el('p',item.description,'muted'));
+  if(found){
+   const detail=scores.details?.[item.id], links=allEdges.filter(x=>x.edge.from===item.id || x.edge.to===item.id);
+   c.append(el('code',item.service || item.id),el('h3',Math.round(preview().nodes[item.id] ?? 0)+'/100 readiness'));
+   if(links.length){
+    const row=el('div',undefined,'actions');
+    for(const {edge:e} of links){
+     const other=e.from===item.id?e.to:e.from;
+     row.append(link(other,(e.from===item.id?'Uses: ':'Used by: ')+labelFor(other)));
+    }
+    c.append(row);
+   }
+   const related=[...(item.runs_on || []),...links.flatMap(x=>x.edge.network_via || [])];
+   if(related.length){
+    const row=el('div',undefined,'actions');
+    for(const id of new Set(related))row.append(link(id,labelFor(id)+' ↗'));
+    c.append(el('h3','Follow into another layer'),row);
+   }
+   for(const file of item.source_files || [])section.append(el('p',file,'muted'));
+   for(const [signal,reason] of Object.entries(item.obs?.reasons || {}))section.append(el('p',signal+' (human override): '+reason));
+   for(const [signal,ev] of Object.entries(item.obs?.evidence || {}))section.append(el('p',signal+': '+[ev].flat().join(', ')));
+   c.append(section);
+   if(detail){
+    const checks=el('details');checks.append(el('summary','Score breakdown · journey weight '+detail.weight));
+    for(const check of detail.checks || []){
+     const earned=Object.hasOwn(o.dismissed_gaps,check.gap_id)?check.points:check.earned;
+     checks.append(el('p',check.title+': '+Number(earned.toFixed(2))+' / '+Number(check.points.toFixed(2))));
+    }
+    c.append(checks);
+   }
+  }else{
+   c.append(el('p',item.protocol || 'Connection','muted'));
+   for(const [k,v] of Object.entries(item.evidence || {}))section.append(el('p',k+': '+v));
+   const row=el('div',undefined,'actions');
+   for(const id of [item.from,item.to,...(item.network_via || [])])row.append(link(id,labelFor(id)+' ↗'));
+   c.append(row,section);
+  }
+  const relatedGaps=gaps.filter(g=>g.target_id===selected);
+  if(relatedGaps.length)c.append(el('h3',found?'Gaps on this component':'Gaps on this connection'));
+  for(const g of relatedGaps)gapCard(g,c);
+ }
+ const labelFor=id=>allNodes.find(x=>x.node.id===id)?.node.label || id;
+ const copyByLayer={
+  app:['How customers move through the app','The requests and background work behind each customer journey.'],
+  infra:['Where the application runs','Workloads and data stores that keep the journeys running.'],
+  network:['How traffic reaches the application','Gateways, services, and policies along the request path.'],
+ };
+ function mapChrome(){
+  const intro=$('map-intro'),bar=$('tourbar');
+  intro.hidden=!!tour;bar.hidden=!tour;intro.replaceChildren();bar.replaceChildren();
+  if(!tour){
+   const [title,body]=copyByLayer[layer];
+   intro.append(el('div',labels[layer]+' / MAP','eyebrow'),el('h2',title),el('p',body));
+   const primary=journeys().find(j=>j.steps.some(id=>allNodes.some(x=>x.node.id===id)));
+   if(primary){const start=button('Start walkthrough',()=>startTour(primary));start.className='mobile-start';intro.append(start);}
+   return;
+  }
+  const {journey:j,steps,index}=tour,id=steps[index],nextId=steps[index+1];
+  const hop=allEdges.some(({layer:l,edge})=>l===layer && edge.from===id && edge.to===nextId);
+  const node=allNodes.find(x=>x.node.id===id)?.node;
+  bar.tabIndex=-1;
+  bar.append(el('div','Step '+(index+1)+' of '+steps.length+' · '+j.name,'eyebrow'),
+   el('h3',labelFor(id)+(hop?' → '+labelFor(nextId):'')),
+   el('p',j.step_notes?.[id] || node?.description || 'This step has no written summary yet.'));
+  const progress=el('progress');
+  progress.max=steps.length;progress.value=index+1;progress.setAttribute('aria-label','Journey progress');
+  const row=el('div',undefined,'actions'), prev=button('Previous',()=>tourStep(index-1)), next=button('Next',()=>tourStep(index+1));
+  prev.disabled=index===0;next.disabled=index===steps.length-1;
+  row.append(prev,next,button('Exit walkthrough',endTour));bar.append(progress,row);
+ }
+ function overview(c){
+  c.append(el('div','WORKSPACE','eyebrow'),el('h2','Observability overview'));
+  const j=journeys().find(j=>j.steps.some(id=>allNodes.some(x=>x.node.id===id)));
+  if(j){
+   const feature=el('section',undefined,'featured');
+   feature.append(el('div','START WITH A CUSTOMER JOURNEY','eyebrow'),el('h3',j.name));
+   if(j.description)feature.append(el('p',j.description,'muted'));
+   const begin=button('Start here',()=>startTour(j));begin.className='primary';begin.id='start-tour';
+   feature.append(begin);c.append(feature);
+  }else c.append(el('p','Add a journey to your overrides to start a walkthrough.','muted'));
+  const row=el('div',undefined,'coverage-grid'), p=preview();
+  for(const l of layers){
+   const chip=button('',()=>{selected=null;jump(l);render()});
+   chip.append(el('strong',Math.round(p.layers[l])),el('small',labels[l]));
+   row.append(chip);
+  }
+  const active=activeGaps(),critical=active.filter(g=>g.severity==='critical');
+  c.append(el('h3','Readiness by layer'),row,el('p','Readiness measures evidence coverage, not uptime.','muted'));
+  const gap=el('section',undefined,'card');
+  gap.append(el('div','WHAT NEEDS ATTENTION','eyebrow'),el('h3',active.length+' active gaps'));
+  if(critical.length)gap.append(el('p',critical.length+' critical · affects priority journeys','muted'));
+  if(active.length)gap.append(button('Review gaps',()=>{tab='Gaps';render()}));
+  c.append(gap);
+ }
+ function journeyPanel(c){
+  if(tour){
+   const {journey:j,steps,index}=tour;
+   c.append(el('div','CUSTOMER JOURNEY','eyebrow'),el('h2',j.name),el('p',j.description || 'Follow each stop on the map.','muted'));
+   const list=el('ol',undefined,'journey-steps');
+   for(const [i,id] of steps.entries()){
+    const li=el('li'), pick=button(labelFor(id),()=>tourStep(i));
+    if(index===i)pick.setAttribute('aria-current','step');
+    li.append(pick);list.append(li);
+   }
+   c.append(list);return;
+  }
+  c.append(el('h2','Customer journeys'),el('p','Walk through what happens, one step at a time.','muted'));
+  for(const j of journeys()){
+   const card=el('section',undefined,'card');
+   card.append(el('div','TIER '+j.tier+' · '+j.steps.length+' STEPS','eyebrow'),el('h3',j.name));
+   if(j.description)card.append(el('p',j.description,'muted'));
+   if(j.steps.some(id=>allNodes.some(x=>x.node.id===id)))card.append(button('Start walkthrough',()=>startTour(j)));
+   else card.append(el('p','No available steps.','muted'));
+   card.append(el('p',j.steps.map(labelFor).join(' → '),'muted'));c.append(card);
+  }
+  if(!b.journeys.length)c.append(el('p','Add journeys to your overrides to document customer paths.','muted'));
+ }
+ function content(){
+  const c=$('content');c.replaceChildren();
+  if(tab==='Overview')return overview(c);
+  if(tab==='Journeys')return journeyPanel(c);
+  if(tab==='Inspect')return inspect(c);
+  if(tab==='Gaps'){
+   c.append(el('h2','Observability gaps'),el('p','Checks without coverage evidence, ranked by impact.','muted'));
+   for(const g of activeGaps())gapCard(g,c);
+   const dismissed=gaps.filter(isDismissed);
+   if(dismissed.length){
+    const d=el('details');d.append(el('summary','Dismissed (with reason) · '+dismissed.length));
+    for(const g of dismissed)gapCard(g,d);
+    c.append(d);
+   }
+   if(!activeGaps().length)c.append(el('p','No active gaps.'));
+   return;
+  }
+  c.append(el('h2','Recent changes'),el('p','Compare coverage with the last saved baseline.','muted'));
+  const d=scores.delta;
+  if(!d){c.append(el('p','No baseline attached to this report.','muted'));return;}
+  c.append(el('p',Object.entries({overall:d.overall,...d.layers}).map(([k,v])=>k+': '+(v>0?'+':'')+v).join(' · ')));
+  for(const k of ['resolved_gaps','new_gaps','improved_nodes','regressed_nodes','added_nodes','removed_nodes','changed_nodes']){
+   if(!d[k]?.length)continue;
+   c.append(el('h3',k.replaceAll('_',' ')));
+   for(const id of d[k]){
+    const g=gaps.find(g=>g.id===id),target=g?.target_id || id;
+    if(allNodes.some(x=>x.node.id===target)||allEdges.some(x=>x.edge.id===target))c.append(button(g?.title || labelFor(id),()=>focus(target)));
+    else c.append(el('p',id,'muted'));
+   }
+  }
+ }
+ function render(){updateScore();renderNav();mapChrome();graph();content();}
+ $('theme').addEventListener('click',()=>{document.documentElement.classList.toggle('light');$('theme').textContent=document.documentElement.classList.contains('light')?'Dark theme':'Light theme'});document.addEventListener('keydown',e=>{const form=/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);if(e.key==='Escape' && tour)endTour();else if(!form && e.key==='/'){e.preventDefault();$('search').focus()}else if(!form && tour && !e.defaultPrevented && (e.key==='ArrowLeft'||e.key==='ArrowRight')){e.preventDefault();tourStep(tour.index+(e.key==='ArrowRight'?1:-1))}});$('labels').addEventListener('click',()=>{plain=!plain;$('labels').textContent=`Labels: ${plain?'Plain':'SRE'}`;graph()});$('search').addEventListener('input',e=>{query=e.target.value.trim().toLowerCase();const results=$('results');results.replaceChildren();if(query)for(const {node,layer:l} of allNodes.filter(({node:n})=>[n.id,n.label,n.description,n.service,n.kind].some(v=>String(v || '').toLowerCase().includes(query))).slice(0,12))results.append(button(`${node.label || node.id} · ${labels[l]}`,()=>{tour=null;spotlight=[];query='';$('search').value='';results.replaceChildren();focus(node.id)}));graph()});$('zoomIn').addEventListener('click',()=>{scale=Math.min(4,scale*1.2);graph()});$('zoomOut').addEventListener('click',()=>{scale=Math.max(.3,scale/1.2);graph()});$('reset').addEventListener('click',()=>{fit();graph()});$('export').addEventListener('click',()=>{const url=URL.createObjectURL(new Blob([JSON.stringify(o,null,2)],{type:'application/json'})),a=el('a');a.href=url;a.download='blueprint.overrides.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)});$('title').textContent=b.project || 'Observability blueprint';resizeMap();render();new ResizeObserver(resizeMap).observe($('graph'));
 })();
 </script></body></html>
