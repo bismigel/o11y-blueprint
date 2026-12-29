@@ -1,4 +1,5 @@
 import { layout } from './scanner/layout.js';
+import { deriveConnectivity } from './connectivity.js';
 import { LAYERS, located, owns, validateBlueprint, validateOverrides, weights } from './schema.js';
 
 const scrub = (value) => {
@@ -8,7 +9,7 @@ const scrub = (value) => {
   delete value.obs.reasons;
 };
 
-export function merge(generated, rawOverrides, previous, baseline) {
+export function merge(generated, rawOverrides, previous, baseline, probes = {}) {
   const bp = structuredClone(validateBlueprint(generated));
   const overrides = validateOverrides(rawOverrides);
   bp.weights = weights(bp.weights);
@@ -46,6 +47,7 @@ export function merge(generated, rawOverrides, previous, baseline) {
       const o = owns(overrides.edges,e.id) ? overrides.edges[e.id] : null;
       if (!o) continue;
       if (owns(o,'network_via')) e.network_via = structuredClone(o.network_via);
+      if (owns(o,'tls')) { e.tls=o.tls; e.tls_reason=o.reason; }
       if (owns(o,'trace_propagated')) {
         e.trace_propagated = o.trace_propagated; e.trace_reason = o.reason;
         delete e.evidence.trace_propagated;
@@ -53,6 +55,8 @@ export function merge(generated, rawOverrides, previous, baseline) {
     }
   }
   layout(bp.layers, (previous ?? baseline)?.layers);
+  bp.connectivity = deriveConnectivity(bp.layers,bp.connectivity_alerts,overrides.edges,probes);
+  delete bp.connectivity_alerts;
   bp.dismissed_gaps = structuredClone(overrides.dismissed_gaps);
   delete bp.scores;
   delete bp.gaps;
@@ -73,6 +77,7 @@ export function diffScores(bp, baseline) {
   const oldGaps = active(baseline), newGaps = active(bp);
   const sorted = (xs) => [...xs].sort();
   const a = bp.scores, b = baseline.scores;
+  if (a.model !== b.model) return { comparable:false, reason:'Readiness rules changed. Create a fresh baseline to compare scores and gaps.' };
   const changed = (id,n) => JSON.stringify(byKey(n)) !== JSON.stringify(byKey(old.get(id))) || a.nodes[id] !== b.nodes[id];
   return {
     overall: a.overall - b.overall,
@@ -84,5 +89,8 @@ export function diffScores(bp, baseline) {
     regressed_nodes: sorted([...now.keys()].filter(id => old.has(id) && a.nodes[id] < b.nodes[id])),
     added_nodes: sorted([...now.keys()].filter(id => !old.has(id))),
     removed_nodes: sorted([...old.keys()].filter(id => !now.has(id))),
+    changed_links: sorted(Object.keys(a.links ?? {}).filter(id => owns(b.links,id) && a.links[id] !== b.links[id])),
+    added_links: sorted(Object.keys(a.links ?? {}).filter(id => !owns(b.links,id))),
+    removed_links: sorted(Object.keys(b.links ?? {}).filter(id => !owns(a.links,id))),
   };
 }

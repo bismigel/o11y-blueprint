@@ -130,16 +130,22 @@ function collectSpan(lines, start) {
   }
   return lines.slice(start, end + 1).join('\n');
 }
+function parsedEndpoint(value) {
+  const u = new URL(value), host = u.hostname.toLowerCase(), scheme = u.protocol.slice(0,-1);
+  if (!host) throw new Error('no host');
+  const port = u.port ? Number(u.port) : scheme==='https' ? 443 : scheme==='http' ? 80 : null;
+  return { dest:host, port, scheme, endpoint:{ host, scheme, ...(port ? { port } : {}) } };
+}
 function resolveDest(span, varValues) {
   const url = span.match(/['"`]([a-z][a-z0-9+.-]*:\/\/[^'"`\s]+)['"`]/i);
-  if (url) { try { const u = new URL(url[1]); return { dest: u.hostname.toLowerCase(), port: u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80), scheme: u.protocol.replace(':', '') }; } catch { /* fall through */ } }
+  if (url) { try { return parsedEndpoint(url[1]); } catch { /* fall through */ } }
   const host = span.match(/\b(?:hostname|host)\s*[:=]\s*['"]([A-Za-z0-9_.-]+)['"]/i) ??
-    span.match(/\(\s*['"]([A-Za-z0-9_.-]+)(?::\d+)?['"]/);
-  if (host) return { dest: host[1].toLowerCase(), port: null, scheme: null };
+    span.match(/\(\s*['"]([A-Za-z0-9_.-]+)(?::(\d+))?['"]/);
+  if (host) { const port = host[2] ? Number(host[2]) : (span.match(/\bport\s*[:=]\s*(\d+)/)?.[1] ? Number(span.match(/\bport\s*[:=]\s*(\d+)/)[1]) : null); return { dest: host[1].toLowerCase(), port, scheme: null, endpoint: port ? { host: host[1].toLowerCase(), port } : { host: host[1].toLowerCase() } }; }
   const ident = span.match(/(?:fetch|axios\.\w+|requests\.\w+|urlopen|NewRequest)\s*\(\s*([A-Za-z_][\w.]*)/);
   if (ident && varValues[ident[1]]) {
     const v = varValues[ident[1]];
-    try { const u = new URL(v); return { dest: u.hostname.toLowerCase(), port: u.port ? Number(u.port) : null, scheme: u.protocol.replace(':', '') }; } catch { return { dest: v.split(/[:\/]/)[0].toLowerCase(), port: null, scheme: null }; }
+    try { return parsedEndpoint(v); } catch { return { dest:v.split(/[:\/]/)[0].toLowerCase(), port:null, scheme:null }; }
   }
   return null;
 }
@@ -171,7 +177,7 @@ function detectCalls(files) {
         if (client === 'postgres' && /\bnew\s+Client/.test(span) && !/from ['"]pg['"]|require\(['"]pg['"]\)/.test(f.content)) continue;
         const dest = resolveDest(span, varValues);
         if (!dest && !client) continue;
-        calls.push({ ...dest, dest:dest?.dest ?? client, protocol:client, trace_propagated: !client && propagates(span), evidence: `${f.path}:${i + 1}` });
+        calls.push({ ...dest, dest:dest?.dest ?? client, protocol:client, trace_propagated: !client && propagates(span), ...(dest?.endpoint ? { endpoint: dest.endpoint } : {}), evidence: `${f.path}:${i + 1}` });
       }
     }
   }

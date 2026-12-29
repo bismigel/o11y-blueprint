@@ -25,11 +25,12 @@ const clamp1000 = (v, fallback = 0) => {
 function nodeScore(bp, layer, node) {
   const s = bp?.scores;
   if (s?.nodes && typeof s.nodes[node?.id] === 'number') return clamp100(s.nodes[node.id]);
+  if (s?.assessed) return null;
   if (s?.layers && typeof s.layers[layer] === 'number') return clamp100(s.layers[layer]);
   if (typeof s?.overall === 'number') return clamp100(s.overall);
   return 0;
 }
-function scoreColor(score) { return score >= 85 ? '#73BF69' : score >= 60 ? '#FF9830' : '#F2495C'; }
+function scoreColor(score) { return score === null ? '#69717a' : score >= 85 ? '#73BF69' : score >= 60 ? '#FF9830' : '#F2495C'; }
 function thresholds() {
   return { mode: 'absolute', steps: [
     { value: null, color: 'red' }, { value: 60, color: 'orange' }, { value: 85, color: 'green' },
@@ -78,7 +79,8 @@ export async function exportGrafana(blueprint, outputDir) {
     const layerGaps = gaps.filter((g) => (g.layer ?? layer) === layer);
     const criticalGaps = layerGaps.filter((g) => String(g.severity ?? '').toLowerCase() === 'critical').length;
     const overall = clamp100(bp?.scores?.overall ?? 0);
-    const layerScore = clamp100(bp?.scores?.layers?.[layer] ?? bp?.scores?.overall ?? 0);
+    const layerScore = bp.scores?.assessed && !bp.scores.assessed[layer] ? 'Not assessed' : clamp100(bp?.scores?.layers?.[layer] ?? 0);
+    const layerLabel = {app:'Application',infra:'Runtime infrastructure',network:'Connectivity resources'}[layer];
 
     // Supplemental transparent anchors for unique off-layer edge endpoints so every
     // named edge resolves inside this dashboard. Anchors are not true nodes.
@@ -119,7 +121,7 @@ export async function exportGrafana(blueprint, outputDir) {
         config: {
           text: { mode: 'fixed', fixed: String(node?.label ?? node?.id ?? '') }, align: 'center', size: 16,
         },
-        background: { color: { field: String(node?.id ?? ''), fixed: scoreColor(score) } },
+        background: { color: { ...(score === null ? {} : { field:node.id }), fixed:scoreColor(score) } },
         border: { color: { fixed: scoreColor(score) } },
         links: otherLayers.map((ol) => ({
           title: `${ol} dashboard`,
@@ -144,7 +146,9 @@ export async function exportGrafana(blueprint, outputDir) {
     }
 
     const canvasPanel = {
-      id: 1, type: 'canvas', title: `${layer} topology`, gridPos: { x: 0, y: 6, w: 24, h: 16 },
+      id: 1, type: 'canvas', title: layerLabel, description: layer==='network' ?
+        'Supporting resources. Layer readiness scores directed connections, not individual resources. See the blueprint report for link evidence and live checks.' :
+        'Canvas colors may use placeholder Prometheus queries; the stat above is evidence-based coverage, not live uptime.', gridPos: { x: 0, y: 6, w: 24, h: 16 },
       datasource: { ...PROM },
       fieldConfig: {
         defaults: { unit: 'percent', decimals: 0, min: 0, max: 100, color: { mode: 'value' }, thresholds: thresholds(), mappings: readinessMappings() },
@@ -154,12 +158,12 @@ export async function exportGrafana(blueprint, outputDir) {
         root: { name: 'root', type: 'frame', elements: [...elements, ...anchors.values()] },
         panZoom: true, infinitePan: true,
       },
-      targets: nodes.length ? nodes.map((node, i) => ({
+      targets: nodes.filter(node=>nodeScore(bp,layer,node)!==null).map((node, i) => ({
         refId: `A${i + 1}`, datasource: { ...PROM },
         expr: placeholderExpr(layer, node, nodeScore(bp, layer, node)),
         legendFormat: String(node?.id ?? `node-${i + 1}`),
         instant: true, range: false, interval: '',
-      })) : [],
+      })),
     };
 
     const stat = (id, title, value, x, unit = 'none', isScore = false) => ({
@@ -196,7 +200,7 @@ export async function exportGrafana(blueprint, outputDir) {
     };
 
     const dashboard = {
-      title: `${project || 'Project'} - ${layer} topology`, uid: uids[layer], schemaVersion: 39,
+      title: `${project || 'Project'} - ${layerLabel}`, uid: uids[layer], schemaVersion: 39,
       version: 1, editable: true, refresh: '30s', time: { from: 'now-1h', to: 'now' },
       timezone: 'browser', tags: ['o11y-blueprint', layer],
       templating: { list: [

@@ -101,8 +101,8 @@
     }
   },
   "dismissed_gaps": {
-    "network:net-ingress-checkout-gateway:tls_expiry_alert": {
-      "reason": "Certificate expiry is monitored externally by the platform certificate service.",
+    "network:edge-web-app-checkout-api-http:latency_metrics": {
+      "reason": "The storefront-to-checkout link is timed by an external synthetic monitor.",
       "updated_by": "user",
       "updated_at": "2026-12-29T00:00:00Z"
     }

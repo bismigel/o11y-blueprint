@@ -1,0 +1,18 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: checkout-observability
+spec:
+  groups:
+    - name: checkout-runtime
+      rules:
+        - record: checkout:container_cpu_seconds:rate5m
+          expr: sum(rate(container_cpu_usage_seconds_total{container="checkout-api"}[5m]))
+        - alert: CheckoutContainerRestarted
+          expr: increase(kube_pod_container_status_restarts_total{container="checkout-api"}[10m]) > 1
+          for: 5m
+    - name: checkout-connectivity
+      rules:
+        - alert: PaymentsProbeUnreachable
+          expr: probe_success{o11y_link="edge-checkout-api-payments-api-http"} == 0
+          for: 5m

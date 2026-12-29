@@ -12,6 +12,8 @@
   <div class="canvas">
    <div class="map-intro" id="map-intro"></div>
    <div class="tourbar" id="tourbar" aria-live="polite" hidden></div>
+   <div id="connections" class="connections" hidden></div>
+   <button id="support-toggle" class="support-toggle" hidden></button>
    <svg id="graph" viewBox="0 0 1000 680" role="group" aria-label="Blueprint graph">
     <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 1 L 9 5 L 0 9 z" fill="context-stroke"/></marker>
     <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse"><path d="M0,6L6,0" class="hatch-line"/></pattern></defs>
@@ -28,10 +30,12 @@
 'use strict';
 (() => {
  const data=JSON.parse(document.getElementById('viewer-data').textContent), b=data.blueprint, o=data.overrides || {};
- const layers=['app','infra','network'], labels={app:'App',infra:'Infra',network:'Network'}, svgNS='http://www.w3.org/2000/svg';
+ const layers=['app','infra','network'], labels={app:'App',infra:'Infra',network:'Connectivity'}, svgNS='http://www.w3.org/2000/svg';
  o.nodes=o.nodes || {}; o.edges=o.edges || {}; o.dismissed_gaps=o.dismissed_gaps || {}; o.journeys=o.journeys || [];
  o.version ||= '1.0';
  const gaps=b.gaps || [], scores=b.scores || {}, allNodes=layers.flatMap(l => (b.layers?.[l]?.nodes || []).map(n=>({node:n,layer:l}))), allEdges=layers.flatMap(l => (b.layers?.[l]?.edges || []).map(edge=>({edge,layer:l})));
+ const connections=b.connectivity?.links || [];
+ let supporting=false;
  let layer='app', tab='Overview', selected=null, spotlight=[], plain=true, query='', scale=1, panX=0, panY=0, drag=null, tour=null, viewH=680;
  const $=id=>document.getElementById(id), el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=String(text);if(cls)e.className=cls;return e}, se=(tag,attrs={})=>{const e=document.createElementNS(svgNS,tag);Object.entries(attrs).forEach(([k,v])=>e.setAttribute(k,String(v)));return e};
  const button=(text,fn)=>{const e=el('button',text);e.type='button';e.addEventListener('click',fn);return e};
@@ -41,11 +45,11 @@
  const color=n=>n>=85?'var(--good)':n>=60?'var(--amber)':'var(--text)';
  function preview(){
   const details=scores.details || {}, values={}, weighted={};
-  for(const l of layers){let sum=0, weight=0;for(const n of b.layers?.[l]?.nodes || []){const d=details[n.id];if(!d)continue;const w=Number(d.weight)||0;let earned=0,points=0;for(const c of d.checks || []){points+=Number(c.points)||0;earned+=Object.prototype.hasOwnProperty.call(o.dismissed_gaps,c.gap_id)?Number(c.points)||0:Number(c.earned)||0}const v=points?100*earned/points:0;values[n.id]=v;sum+=v*w;weight+=w}weighted[l]=weight?sum/weight:0}
-  let total=0,weight=0;for(const l of layers){const w=Number(b.weights?.[l])||0;if((b.layers?.[l]?.nodes || []).length && w>0){total+=weighted[l]*w;weight+=w}}
-  return {nodes:values,layers:weighted,overall:weight?Math.round(total/weight):0};
+  for(const l of layers){let sum=0, weight=0;for(const n of (l==='network' && b.connectivity ? connections : b.layers?.[l]?.nodes || [])){const d=details[n.id];if(!d)continue;const w=Number(d.weight)||0;let earned=0,points=0;for(const c of d.checks || []){points+=Number(c.points)||0;earned+=Object.prototype.hasOwnProperty.call(o.dismissed_gaps,c.gap_id)?Number(c.points)||0:Number(c.earned)||0}const v=points?100*earned/points:0;values[n.id]=v;sum+=v*w;weight+=w}weighted[l]=weight?sum/weight:null}
+  let total=0,weight=0;for(const l of layers){const w=Number(b.weights?.[l])||0;if((scores.assessed ? Number(scores.assessed[l])>0 : (b.layers?.[l]?.nodes || []).length>0) && weighted[l]!==null && w>0){total+=weighted[l]*w;weight+=w}}
+  return {nodes:values,layers:weighted,overall:weight?Math.round(total/weight):null};
  }
- function updateScore(){const p=preview(), hasDetails=Object.keys(scores.details || {}).length>0, v=hasDetails?p.overall:(scores.overall ?? 0);$('score').textContent=`Readiness ${v}`;$('score').className='pill '+(v>=85?'green':v>=60?'amber':'red');const d=scores.delta?.overall;$('delta').textContent=d?`${d>0?'+':''}${d} pts`:''}
+ function updateScore(){const p=preview(), hasDetails=Object.keys(scores.details || {}).length>0, v=hasDetails?p.overall:null;$('score').textContent=v===null?'Readiness: Not assessed':`Readiness ${v}`;$('score').className='pill '+(v===null?'':v>=85?'green':v>=60?'amber':'red');const d=scores.delta?.overall;$('delta').textContent=d?`${d>0?'+':''}${d} pts`:''}
  function position(n){
   const override=Object.hasOwn(o.nodes,n.id) ? o.nodes[n.id] : null;
   return override?.pinned && override.pos ? override.pos : n.pos;
@@ -95,6 +99,7 @@
   const id=tour.steps[tour.index], found=allNodes.find(x=>x.node.id===id);
   spotlight=tour.steps.slice(Math.max(0,tour.index-1),tour.index+2);
   selected=id;
+  if(found.layer==='network')supporting=true;
   if(found.layer!==layer)jump(found.layer);
   render();
  }
@@ -105,19 +110,21 @@
   render();
   $('start-tour')?.focus({preventScroll:true});
  }
- function focus(id){
+ function focus(id,scope){
   const found=allNodes.find(x=>x.node.id===id);
-  const edge=allEdges.find(x=>x.edge.id===id);
-  if(!found && !edge)return;
-  tour=null;spotlight=[];layer=(found || edge).layer;selected=id;tab='Inspect';
+  const connection=connections.find(x=>x.id===id);
+  const edge=allEdges.find(x=>x.edge.id===id && (!scope || x.layer===scope));
+  if(!found && !edge && !connection)return;
+  tour=null;spotlight=[];layer=scope==='network' && connection ? 'network' : (found || edge)?.layer || 'network';selected=id;tab='Inspect';
+  if(scope==='network' && connection)supporting=false;
+  else if(found?.layer==='network')supporting=true;
   const node=found?.node || allNodes.find(x=>x.node.id===edge?.edge.from)?.node;
   if(node){const p=position(node);scale=1.6;panX=500-(p.x+p.w/2)*scale;panY=viewH*.53-(p.y+p.h/2)*scale;}
   render();
  }
  function relatedGaps(n){
   if(layer!=='app')return [];
-  const ids=new Set([...(n.runs_on || []),...allEdges
-   .filter(({layer:l,edge:e})=>l==='app' && (e.from===n.id || e.to===n.id)).flatMap(({edge})=>edge.network_via || [])]);
+  const ids=new Set([...(n.runs_on || []),...connections.filter(l=>l.from===n.id || l.to===n.id).map(l=>l.id)]);
   return activeGaps().filter(g=>g.severity==='critical' && ids.has(g.target_id));
  }
  function graph(){
@@ -161,10 +168,10 @@
   }
   const scoresNow=preview();
   for(const n of ns){
-   const {x,y,w,h}=positions.get(n.id), score=scoresNow.nodes[n.id] ?? scores.nodes?.[n.id] ?? 0;
+   const {x,y,w,h}=positions.get(n.id), score=layer==='network' && b.connectivity ? null : scoresNow.nodes[n.id] ?? (scores.details?.[n.id] ? scores.nodes?.[n.id] : null);
    const matched=!query || [n.id,n.label,n.description,n.service,n.kind].some(v=>String(v || '').toLowerCase().includes(query));
    const hop=spotlight.indexOf(n.id);
-   const g=se('g',{class:'node',tabindex:0,role:'button','aria-label':`${n.label}, score ${Math.round(score)}`,opacity:matched && (!spotlight.length || hop>=0)?1:.22,'data-id':n.id});
+   const g=se('g',{class:'node',tabindex:0,role:'button','aria-label':`${n.label}, ${score===null?'not assessed':'score '+Math.round(score)}`,opacity:matched && (!spotlight.length || hop>=0)?1:.22,'data-id':n.id});
 
    const instrumented=Object.entries(n.obs || {}).some(([k,v])=>!['cardinality_safe','cardinality_risk'].includes(k)&&v===true);
    const improved=(scores.delta?.improved_nodes || []).includes(n.id);
@@ -192,8 +199,8 @@
    const title=hop>=0?`${tour.steps.indexOf(n.id)+1}. ${caption}`:caption;
    if(h>=16)wrapped(title,y+17,'node-title',limit,h>=48?2:1);
    if(h>=81)wrapped(n.description,y+49,'node-sub',Math.max(9,Math.floor((w-18)/5.6)),h>=100?2:1);
-   if(h>=55)wrapped(n.service||n.id,y+h-10,'node-meta',Math.max(6,Math.floor((w-48)/5.8)),1);
-   if(h>=50&&w>=85){
+   if(h>=55)wrapped(layer==='infra' && n.runtime ? [n.runtime.type,n.runtime.platform].filter(Boolean).join(' · ') : n.service||n.id,y+h-10,'node-meta',Math.max(6,Math.floor((w-48)/5.8)),1);
+   if(h>=50&&w>=85&&score!==null){
     const badge=se('text',{x:x+w-10,y:y+h-10,'text-anchor':'end',style:`fill:${color(score)};font-weight:650;font-size:11px`});
     badge.textContent=(improved?'↑ ':'')+Math.round(score);g.append(badge);
    }
@@ -212,8 +219,8 @@
    if(related.length){
     const dot=se('circle',{cx:x+w-9,cy:y+8,r:4.5,class:'bubble',tabindex:0,role:'button','aria-label':'Jump to critical linked gap'});
     const tip=se('title');tip.textContent=related.map(g=>g.title).join('; ');dot.append(tip);
-    dot.addEventListener('click',()=>focus(related[0].target_id));
-    dot.addEventListener('keydown',e=>{if(e.key==='Enter')focus(related[0].target_id);});root.append(dot);
+    dot.addEventListener('click',()=>focus(related[0].target_id,related[0].layer));
+    dot.addEventListener('keydown',e=>{if(e.key==='Enter')focus(related[0].target_id,related[0].layer);});root.append(dot);
    }
   }
  }
@@ -251,13 +258,13 @@
  },{passive:false});
  function renderNav(){const l=$('layers');l.replaceChildren();for(const x of layers){const v=button(labels[x],()=>{tour=null;spotlight=[];jump(x);render()});v.setAttribute('aria-pressed',String(x===layer));l.append(v)}const t=$('tabs');t.replaceChildren();for(const x of ['Overview','Journeys','Gaps','Recent Changes','Inspect']){const v=button(x,()=>{tour=null;spotlight=[];if(x==='Overview'){selected=null;fit();}tab=x;render()});v.setAttribute('role','tab');v.setAttribute('aria-selected',String(x===tab));t.append(v)}}
  async function copy(text){try{if(navigator.clipboard && window.isSecureContext){await navigator.clipboard.writeText(text);return}}catch{}const field=el('textarea');field.value=text;field.style.position='fixed';field.style.left='-9999px';document.body.append(field);field.select();let ok=false;try{ok=document.execCommand('copy')}catch{}field.remove();if(!ok)window.prompt('Copy this text:',text)}
- function gapCard(g,container){const card=el('section',undefined,'card');card.append(el('h3',g.title),el('div',`${g.severity || ''} · ${g.layer || ''} · impact ${g.impact ?? 0}`,'muted'),el('p',g.plain_english_why || ''),el('p',g.evidence_file ? `Evidence: ${g.evidence_file}` : ''));if(g.fix_snippet){const d=el('details');d.append(el('summary','Suggested fix'),el('pre',g.fix_snippet));card.append(d)}const actions=el('div',undefined,'actions');actions.append(button('Focus',()=>focus(g.target_id)),button('Copy Fix Snippet',()=>copy(g.fix_snippet || '')),button('Copy Agent Prompt',()=>copy(`Fix gap ${g.id} in ${g.evidence_file || 'the owning service or manifest'}: ${g.title}\n${g.plain_english_why || ''}\nEvidence: ${g.evidence_file || ''}\n${g.fix_snippet || ''}`)));if(!isDismissed(g))actions.append(button('Mark as Covered / Dismiss',()=>{const reason=window.prompt('Reason for dismissing this gap:');if(!reason || !reason.trim())return;o.dismissed_gaps[g.id]=metadata(reason.trim());render()}));else card.append(el('p',`Dismissed: ${o.dismissed_gaps[g.id]?.reason || g.dismiss_reason || ''}`,'muted'));card.append(actions);container.append(card)}
+ function gapCard(g,container){const card=el('section',undefined,'card');card.append(el('h3',g.title),el('div',`${g.severity || ''} · ${labels[g.layer] || ''} · impact ${g.impact ?? 0}`,'muted'),el('p',g.plain_english_why || ''),el('p',g.evidence_file ? `Evidence: ${g.evidence_file}` : ''));if(g.fix_snippet){const d=el('details');d.append(el('summary','Suggested fix'),el('pre',g.fix_snippet));card.append(d)}const actions=el('div',undefined,'actions');actions.append(button('Focus',()=>focus(g.target_id,g.layer)),button('Copy Fix Snippet',()=>copy(g.fix_snippet || '')),button('Copy Agent Prompt',()=>copy(`Fix gap ${g.id} in ${g.evidence_file || 'the owning service or manifest'}: ${g.title}\n${g.plain_english_why || ''}\nEvidence: ${g.evidence_file || ''}\n${g.fix_snippet || ''}`)));if(!isDismissed(g))actions.append(button('Mark as Covered / Dismiss',()=>{const reason=window.prompt('Reason for dismissing this gap:');if(!reason || !reason.trim())return;o.dismissed_gaps[g.id]=metadata(reason.trim());render()}));else card.append(el('p',`Dismissed: ${o.dismissed_gaps[g.id]?.reason || g.dismiss_reason || ''}`,'muted'));card.append(actions);container.append(card)}
  function inspect(c){
-  const found=allNodes.find(x=>x.node.id===selected), edge=allEdges.find(x=>x.edge.id===selected);
-  if(!found && !edge){
+  const found=allNodes.find(x=>x.node.id===selected), connection=layer==='network' && connections.find(x=>x.id===selected), edge=allEdges.find(x=>x.edge.id===selected && x.layer===layer);
+  if(!found && !edge && !connection){
    c.append(el('h2','Choose a component'),el('p','Select a card or connection to inspect its readiness and evidence.','muted'));return;
   }
-  const item=found?.node || edge.edge, section=el('details');
+  const item=found?.node || connection || edge.edge, section=el('details');
   section.append(el('summary','Source and evidence'));
   const link=(id,text)=>{const b=button(text,()=>focus(id));b.title=id;return b;};
   c.append(el('div',found?labels[found.layer]+' / '+item.kind:'CONNECTION','eyebrow'),
@@ -265,7 +272,16 @@
   if(item.description)c.append(el('p',item.description,'muted'));
   if(found){
    const detail=scores.details?.[item.id], links=allEdges.filter(x=>x.edge.from===item.id || x.edge.to===item.id);
-   c.append(el('code',item.service || item.id),el('h3',Math.round(preview().nodes[item.id] ?? 0)+'/100 readiness'));
+   const value=found.layer==='network' && b.connectivity ? null : preview().nodes[item.id];
+   c.append(el('code',item.service || item.id),el('h3',value==null?'Not assessed':Math.round(value)+'/100 readiness'));
+   if(found.layer==='infra' && item.runtime){
+    const r=item.runtime;
+    c.append(el('h3','Declared runtime inventory'),el('p',[r.type,r.platform].filter(Boolean).join(' · ')),el('p',r.source?'Declaration: '+r.source:'Declaration source not provided','muted'));
+    if(r.base_image)c.append(el('p','Declared base image: '+r.base_image+' · build only, not running placement'));
+    if(r.replicas!=null)c.append(el('p','Declared replicas: '+r.replicas));
+    if(r.containers?.length)c.append(el('p','Declared container templates (not running pods or hosts): '+r.containers.map(x=>x.name+(x.image?' · '+x.image:'')).join(', ')));
+    c.append(el('p',r.placement ? 'Placement: '+r.placement.label+(r.placement.source?' · '+r.placement.source:'') : r.type==='external' && !r.source ? 'No managing declaration' : r.type==='template' ? 'Deployment not established by a build file' : r.type==='host' ? 'Declared host, not verified live' : 'Host placement not known from this repo','muted'));
+   }
    if(links.length){
     const row=el('div',undefined,'actions');
     for(const {edge:e} of links){
@@ -278,13 +294,28 @@
    if(related.length){
     const row=el('div',undefined,'actions');
     for(const id of new Set(related))row.append(link(id,labelFor(id)+' ↗'));
-    c.append(el('h3','Follow into another layer'),row);
+    c.append(el('h3',found.layer==='app' ? 'Runs on / related resources' : 'Follow into another layer'),row);
+   }
+   if(item.built_from?.length)c.append(el('h3','Built from (not a deployment)'),...item.built_from.map(id=>link(id,labelFor(id)+' ↗')));
+   if(found.layer==='infra'){
+    const hosted=allNodes.filter(x=>x.layer==='app' && x.node.runs_on?.includes(item.id));
+    if(hosted.length)c.append(el('h3','Applications running here'),...hosted.map(x=>link(x.node.id,x.node.label+' ↗')));
    }
    for(const file of item.source_files || [])section.append(el('p',file,'muted'));
-   for(const [signal,reason] of Object.entries(item.obs?.reasons || {}))section.append(el('p',signal+' (human override): '+reason));
-   for(const [signal,ev] of Object.entries(item.obs?.evidence || {}))section.append(el('p',signal+': '+[ev].flat().join(', ')));
+   if(found.layer==='infra'){
+    const safeguards=new Set(['readiness_probe','liveness_probe','resource_limits','use_metrics']);
+    for(const [heading,match] of [['Runtime telemetry',false],['Declared safeguards',true]]){
+     const group=el('section');group.append(el('h3',heading));
+     for(const [signal,ev] of Object.entries(item.obs?.evidence || {}))if(safeguards.has(signal)===match)group.append(el('p',signal+': '+[ev].flat().join(', ')));
+     for(const [signal,reason] of Object.entries(item.obs?.reasons || {}))if(safeguards.has(signal)===match)group.append(el('p',signal+' (human override): '+reason));
+     section.append(group);
+    }
+   }else{
+    for(const [signal,reason] of Object.entries(item.obs?.reasons || {}))section.append(el('p',signal+' (human override): '+reason));
+    for(const [signal,ev] of Object.entries(item.obs?.evidence || {}))section.append(el('p',signal+': '+[ev].flat().join(', ')));
+   }
    c.append(section);
-   if(detail){
+   if(detail && !(found.layer==='network' && b.connectivity)){
     const checks=el('details');checks.append(el('summary','Score breakdown · journey weight '+detail.weight));
     for(const check of detail.checks || []){
      const earned=Object.hasOwn(o.dismissed_gaps,check.gap_id)?check.points:check.earned;
@@ -294,10 +325,31 @@
    }
   }else{
    c.append(el('p',item.protocol || 'Connection','muted'));
-   for(const [k,v] of Object.entries(item.evidence || {}))section.append(el('p',k+': '+v));
+   if(connection){
+    const origin=item.provenance==='declared'?'Declared in infrastructure':'Discovered in source';
+    const tls=item.tls==='yes'?'TLS indicated':item.tls==='no'?'Plain HTTP indicated':'TLS not established from repo';
+    c.append(el('p',origin+(item.evidence?' · '+item.evidence:''),'muted'),
+      el('p',tls+' · '+(item.dns?'Hostname: '+item.endpoint?.host:'No DNS name established')),el('code',item.id));
+    if(item.tls_reason)c.append(el('p','TLS override: '+item.tls_reason,'muted'));
+    if(item.live){c.append(el('h3','Last observation (not a readiness score)'),el('p',[item.live.checked_at,item.live.vantage,item.live.target].filter(Boolean).join(' · '),'muted'));for(const check of item.live.checks || [])c.append(el('p',check.kind+': '+check.status+(check.detail?' · '+check.detail:'')));}
+    else c.append(el('p','Live status: Not checked','muted'));
+    c.append(el('p','To check live, run probe --link ID --target URL against a confirmed health endpoint. This report never runs a check itself.','muted'));
+    for(const [k,v] of Object.entries(item.obs?.evidence || {}))section.append(el('p',k+': '+[v].flat().join(', ')));
+    for(const [k,v] of Object.entries(item.obs?.reasons || {}))section.append(el('p',k+': '+v));
+    const detail=scores.details?.[item.id];
+    if(detail){const checks=el('details');checks.append(el('summary','Monitoring score breakdown'));for(const check of detail.checks || [])checks.append(el('p',check.title+': '+(Object.hasOwn(o.dismissed_gaps,check.gap_id)?check.points:check.earned)+' / '+check.points));c.append(checks);}
+   }
+   if(!connection && connections.some(l=>l.id===item.id))c.append(button('Inspect connectivity ↗',()=>focus(item.id,'network')));
+   for(const [k,v] of Object.entries(item.evidence && typeof item.evidence==='object' ? item.evidence : {}))section.append(el('p',k+': '+v));
    const row=el('div',undefined,'actions');
-   for(const id of [item.from,item.to,...(item.network_via || [])])row.append(link(id,labelFor(id)+' ↗'));
-   c.append(row,section);
+   for(const id of [item.from,item.to])row.append(link(id,labelFor(id)+' ↗'));
+   c.append(row);
+   if(item.network_via?.length){
+    const supporting=el('div',undefined,'actions');
+    for(const id of item.network_via)supporting.append(link(id,labelFor(id)+' ↗'));
+    c.append(el('h3','Related network configuration'),supporting);
+   }
+   c.append(section);
   }
   const relatedGaps=gaps.filter(g=>g.target_id===selected);
   if(relatedGaps.length)c.append(el('h3',found?'Gaps on this component':'Gaps on this connection'));
@@ -306,12 +358,12 @@
  const labelFor=id=>allNodes.find(x=>x.node.id===id)?.node.label || id;
  const copyByLayer={
   app:['How customers move through the app','The requests and background work behind each customer journey.'],
-  infra:['Where the application runs','Workloads and data stores that keep the journeys running.'],
+  infra:['Where the application runs','Declared workloads, containers and data stores. Hosts are shown only when identified.'],
   network:['How traffic reaches the application','Gateways, services, and policies along the request path.'],
  };
  function mapChrome(){
   const intro=$('map-intro'),bar=$('tourbar');
-  intro.hidden=!!tour;bar.hidden=!tour;intro.replaceChildren();bar.replaceChildren();
+  intro.hidden=!!tour || (layer==='network' && !supporting);bar.hidden=!tour;intro.replaceChildren();bar.replaceChildren();
   if(!tour){
    const [title,body]=copyByLayer[layer];
    intro.append(el('div',labels[layer]+' / MAP','eyebrow'),el('h2',title),el('p',body));
@@ -345,7 +397,7 @@
   const row=el('div',undefined,'coverage-grid'), p=preview();
   for(const l of layers){
    const chip=button('',()=>{selected=null;jump(l);render()});
-   chip.append(el('strong',Math.round(p.layers[l])),el('small',labels[l]));
+   chip.append(el('strong',p.layers[l]===null || (scores.assessed && !scores.assessed[l])?'Not assessed':Math.round(p.layers[l])),el('small',labels[l]));
    row.append(chip);
   }
   const active=activeGaps(),critical=active.filter(g=>g.severity==='critical');
@@ -399,18 +451,50 @@
   c.append(el('h2','Recent changes'),el('p','Compare coverage with the last saved baseline.','muted'));
   const d=scores.delta;
   if(!d){c.append(el('p','No baseline attached to this report.','muted'));return;}
+  if(d.comparable===false){c.append(el('p',d.reason,'muted'));return;}
   c.append(el('p',Object.entries({overall:d.overall,...d.layers}).map(([k,v])=>k+': '+(v>0?'+':'')+v).join(' · ')));
-  for(const k of ['resolved_gaps','new_gaps','improved_nodes','regressed_nodes','added_nodes','removed_nodes','changed_nodes']){
+  for(const k of ['resolved_gaps','new_gaps','improved_nodes','regressed_nodes','added_nodes','removed_nodes','changed_nodes','changed_links','added_links','removed_links']){
    if(!d[k]?.length)continue;
    c.append(el('h3',k.replaceAll('_',' ')));
    for(const id of d[k]){
     const g=gaps.find(g=>g.id===id),target=g?.target_id || id;
-    if(allNodes.some(x=>x.node.id===target)||allEdges.some(x=>x.edge.id===target))c.append(button(g?.title || labelFor(id),()=>focus(target)));
+    if(allNodes.some(x=>x.node.id===target)||allEdges.some(x=>x.edge.id===target))c.append(button(g?.title || labelFor(id),()=>focus(target,g?.layer || (k.endsWith('_links')?'network':undefined))));
     else c.append(el('p',id,'muted'));
    }
   }
  }
- function render(){updateScore();renderNav();mapChrome();graph();content();}
+ function connectionBoard(){
+  const board=$('connections'), toggle=$('support-toggle'), show=layer==='network', map=!show || supporting || !!tour;
+  board.hidden=!show || map;
+  board.closest('.canvas').classList.toggle('board-mode',!board.hidden);
+  toggle.hidden=!show; toggle.textContent=map?'Show connections':'Show supporting resources';
+  $('graph').hidden=!map; document.querySelector('.map-controls').hidden=!map; document.querySelector('.map-key').hidden=!map;
+  board.replaceChildren();
+  if(!show || map)return;
+  board.append(el('div','CONNECTIVITY / CONNECTIONS','eyebrow'),el('h2','Connections'),el('p','Declared and discovered connections. Live checks describe only the last observation.','muted'));
+  if(!connections.length)board.append(el('p','No connections discovered or declared.','muted'));
+
+  const rank=new Map(journeys().flatMap(j=>j.steps.map((id,i)=>[id,j.tier*100+i])).sort((a,b)=>b[1]-a[1]));
+  const sorted=[...connections].sort((a,b)=>(rank.get(a.from)??999)-(rank.get(b.from)??999));
+  const groups=new Map();
+  for(const link of sorted){if(!groups.has(link.from))groups.set(link.from,[]);groups.get(link.from).push(link);}
+  for(const [source,links] of groups){
+   const group=el('section',undefined,'connection-group');
+   group.append(el('h3',labelFor(source)));
+   for(const link of links){
+    const row=button('',()=>focus(link.id,'network'));row.className='connection-row';
+    if(selected===link.id)row.setAttribute('aria-pressed','true');
+    const statuses=(link.live?.checks || []).map(x=>x.status);
+    const status=!link.live?'Not checked live':statuses.includes('fail')?'Check failed':statuses.includes('unknown')?'Check inconclusive':statuses.includes('pass')?'Checked from CLI':'Not verified';
+    row.append(el('strong',labelFor(link.from)+' → '+labelFor(link.to)),
+     el('span',[link.protocol?.toUpperCase(),link.provenance==='declared'?'Declared in infrastructure':'Discovered in source',status].filter(Boolean).join(' · '),'muted'));
+    group.append(row);
+   }
+   board.append(group);
+  }
+ }
+ $('support-toggle').addEventListener('click',()=>{supporting=!supporting;render()});
+ function render(){updateScore();renderNav();mapChrome();connectionBoard();graph();content();}
  $('theme').addEventListener('click',()=>{document.documentElement.classList.toggle('light');$('theme').textContent=document.documentElement.classList.contains('light')?'Dark theme':'Light theme'});document.addEventListener('keydown',e=>{const form=/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);if(e.key==='Escape' && tour)endTour();else if(!form && e.key==='/'){e.preventDefault();$('search').focus()}else if(!form && tour && !e.defaultPrevented && (e.key==='ArrowLeft'||e.key==='ArrowRight')){e.preventDefault();tourStep(tour.index+(e.key==='ArrowRight'?1:-1))}});$('labels').addEventListener('click',()=>{plain=!plain;$('labels').textContent=`Labels: ${plain?'Plain':'SRE'}`;graph()});$('search').addEventListener('input',e=>{query=e.target.value.trim().toLowerCase();const results=$('results');results.replaceChildren();if(query)for(const {node,layer:l} of allNodes.filter(({node:n})=>[n.id,n.label,n.description,n.service,n.kind].some(v=>String(v || '').toLowerCase().includes(query))).slice(0,12))results.append(button(`${node.label || node.id} · ${labels[l]}`,()=>{tour=null;spotlight=[];query='';$('search').value='';results.replaceChildren();focus(node.id)}));graph()});$('zoomIn').addEventListener('click',()=>{scale=Math.min(4,scale*1.2);graph()});$('zoomOut').addEventListener('click',()=>{scale=Math.max(.3,scale/1.2);graph()});$('reset').addEventListener('click',()=>{fit();graph()});$('export').addEventListener('click',()=>{const url=URL.createObjectURL(new Blob([JSON.stringify(o,null,2)],{type:'application/json'})),a=el('a');a.href=url;a.download='blueprint.overrides.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)});$('title').textContent=b.project || 'Observability blueprint';resizeMap();render();new ResizeObserver(resizeMap).observe($('graph'));
 })();
 </script></body></html>

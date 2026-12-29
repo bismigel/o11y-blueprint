@@ -35,6 +35,8 @@ export function detectNetwork(files) {
         if (backendPattern) {
           extra._backendEvidence = Object.fromEntries([...doc.text.matchAll(backendPattern)].map(m => [slug(m[1]), `${f.path}:${doc.start + lineOf(doc.text,m.index) - 1}`]));
           extra._backends = Object.keys(extra._backendEvidence);
+          const bp = doc.text.match(/backend-protocol:\s*["']?(HTTPS|HTTP)\b/i);
+          if (bp) extra._backendTls = Object.fromEntries(extra._backends.map(b => [b, bp[1].toUpperCase() === 'HTTPS' ? 'yes' : 'no']));
         }
         add(makeNode({ id: `net-${kind.toLowerCase()}-${slug(name)}`, label: `${kind} ${name}`, description: `${kind} ${name}`, service: slug(name), kind: kind.toLowerCase(), path: f.path, obs: netObs(doc.text, doc.start, f.path), names: [slug(name), name.toLowerCase()], extra }));
       }

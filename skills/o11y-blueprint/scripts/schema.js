@@ -35,6 +35,19 @@ function journey(j, partial = false) {
   if (!partial || owns(j,'steps')) ensure(Array.isArray(j.steps) && j.steps.every(id), `invalid steps for journey ${j.id}`);
 }
 
+function validateLive(p) {
+  return record(p) && typeof p.checked_at === 'string' && Number.isFinite(Date.parse(p.checked_at)) &&
+    typeof p.target === 'string' && typeof p.vantage === 'string' && Array.isArray(p.checks) &&
+    p.checks.length > 0 && p.checks.every(c => record(c) && typeof c.kind === 'string' &&
+      ['pass','fail','unknown','skipped'].includes(c.status) && typeof c.detail === 'string');
+}
+
+export function validateProbeStore(input) {
+  ensure(record(input) && input.version === '1.0' && record(input.links), 'invalid blueprint.probes.json');
+  for (const [key,p] of Object.entries(input.links)) ensure(id(key) && validateLive(p) && typeof p.link_identity === 'string', `invalid probe record: ${key}`);
+  return input;
+}
+
 export function validateBlueprint(bp) {
   ensure(record(bp) && bp.version === '1.0' && typeof bp.project === 'string', 'invalid blueprint version or project');
   ensure(Array.isArray(bp.journeys), 'journeys must be an array');
@@ -63,6 +76,18 @@ export function validateBlueprint(bp) {
   for (const l of LAYERS) for (const e of bp.layers[l].edges) {
     ensure(nodes.has(e.from) && nodes.has(e.to), `unknown edge endpoint: ${e.id}`);
   }
+  if (bp.connectivity !== undefined) {
+    ensure(Array.isArray(bp.connectivity?.links), 'invalid connectivity links');
+    const linkIds = new Set();
+    for (const l of bp.connectivity.links) {
+      ensure(record(l) && edges.has(l.id) && nodes.has(l.from) && nodes.has(l.to) && !linkIds.has(l.id) &&
+        ['app','network'].includes(l.scope) && ['yes','no','unknown'].includes(l.tls) &&
+        typeof l.dns === 'boolean' && located(l.evidence) && record(l.obs?.evidence) &&
+        Array.isArray(l.network_via) && l.network_via.every(id) &&
+        (!owns(l,'live') || validateLive(l.live)), `invalid connectivity link: ${l?.id}`);
+      linkIds.add(l.id);
+    }
+  }
   weights(bp.weights);
   return bp;
 }
@@ -84,6 +109,7 @@ export function validateOverrides(o) {
       if (v.pinned === true && owns(v, 'pos')) ensure(position(v.pos), `invalid pinned position: ${k}`);
       if (owns(v,'obs')) ensure(record(v.obs) && Object.values(v.obs).every(x => typeof x === 'boolean') && reasoned(v), `observation override ${k} needs boolean signals and a reason`);
       if (owns(v,'trace_propagated')) ensure(typeof v.trace_propagated === 'boolean' && reasoned(v), `trace override ${k} needs a boolean and a reason`);
+      if (key === 'edges' && owns(v,'tls')) ensure(['yes','no','unknown'].includes(v.tls) && reasoned(v), `TLS override ${k} needs yes/no/unknown and a reason`);
     }
   }
   return result;

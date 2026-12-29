@@ -6,7 +6,9 @@ import { merge } from './merge.js';
 import { score } from './scorer/index.js';
 import { buildViewer } from './viewer/build.js';
 import { exportGrafana } from './exporters/grafana.js';
-import { emptyOverrides, readJSON, validateBlueprint, validateOverrides, writeJSON } from './schema.js';
+import { probeHttp, probeKubernetes, probeSummary } from './probe.js';
+import { linkIdentity } from './connectivity.js';
+import { emptyOverrides, readJSON, validateBlueprint, validateOverrides, validateProbeStore, writeJSON } from './schema.js';
 
 const HELP = `Usage: node cli.js <command>
   scan [repo]                       Refresh blueprint.generated.json only
@@ -15,6 +17,10 @@ const HELP = `Usage: node cli.js <command>
   build [repo]                      Write the offline report.html
   export grafana BLUEPRINT [-o DIR] Write native Canvas dashboards
   all [repo] [--baseline FILE] [--min-score N]
+  probe [repo] --list              List grounded connections; no live requests
+  probe [repo] --link ID --target URL
+  probe [repo] --link ID --kube-context CTX --namespace NS --service NAME
+                                   Explicit read-only check from this machine
 Defaults: repo = current directory; artifacts = .o11y-blueprint/.`;
 
 function options(args, allowed) {
@@ -23,7 +29,7 @@ function options(args, allowed) {
     const a = args.shift();
     if (!a.startsWith('-')) { pos.push(a); continue; }
     if (!allowed.includes(a) || Object.hasOwn(opts,a)) throw new Error(`unexpected or duplicate option: ${a}`);
-    if (a === '--write') { opts[a] = true; continue; }
+    if (['--write','--list'].includes(a)) { opts[a] = true; continue; }
     const value = args.shift();
     if (!value || value.startsWith('-')) throw new Error(`missing value for ${a}`);
     opts[a] = value;
@@ -45,7 +51,7 @@ async function main([cmd, ...args]) {
   }
   const allowed = {
     scan:[], merge:['--baseline'], score:['--write','--baseline','--min-score'], build:[],
-    all:['--baseline','--min-score'],
+    all:['--baseline','--min-score'], probe:['--list','--link','--target','--kube-context','--namespace','--service'],
   };
   if (!Object.hasOwn(allowed,cmd)) throw new Error(`unknown command: ${cmd}`);
   const {pos,opts} = options(args,allowed[cmd]);
@@ -57,7 +63,31 @@ async function main([cmd, ...args]) {
   if (art && !art.isDirectory()) throw new Error(`not a real directory: ${dir}`);
   const path = (name) => join(dir,name);
   const generated = path('blueprint.generated.json'), merged = path('blueprint.json');
-  const overridePath = path('blueprint.overrides.json');
+  const overridePath = path('blueprint.overrides.json'), probePath = path('blueprint.probes.json');
+  if (cmd === 'probe') {
+    const bp = validateBlueprint(await readJSON(merged));
+    if (!bp.connectivity) throw new Error('run all first to build connectivity links');
+    const links = bp.connectivity.links;
+    if (opts['--list']) {
+      if (Object.keys(opts).length !== 1) throw new Error('--list cannot be combined with a live check');
+      if (!links.length) console.log('No grounded connections available to probe.');
+      for (const l of links) console.log(`${l.id} · ${l.from} → ${l.to}${l.endpoint ? ` · ${l.endpoint.host}` : ''}`);
+      return;
+    }
+    const link = links.find(l => l.id === opts['--link']);
+    if (!link) throw new Error('provide a known --link ID (see probe --list)');
+    const target = opts['--target'], kube = [opts['--kube-context'],opts['--namespace'],opts['--service']];
+    if ((target && kube.some(Boolean)) || (!target && !kube.every(Boolean))) {
+      throw new Error('supply either an explicit --target URL, or --kube-context, --namespace and --service together');
+    }
+    const probes = validateProbeStore(await readJSON(probePath,{version:'1.0',links:{}}));
+    const observation = target ? await probeHttp(target) : await probeKubernetes(...kube);
+    probes.links[link.id] = { ...observation, link_identity:linkIdentity(link) };
+    await writeJSON(probePath,probes);
+    console.log(probeSummary(observation));
+    console.log(`Saved ${probePath}; run all to attach this observation to the report. Monitoring readiness is unchanged.`);
+    return;
+  }
   const baseline = opts['--baseline'] ? validateBlueprint(await readJSON(resolve(opts['--baseline']))) : null;
   if (baseline && !baseline.scores) throw new Error('--baseline must refer to a scored blueprint');
   const minimum = opts['--min-score'] === undefined ? null : Number(opts['--min-score']);
@@ -74,7 +104,8 @@ async function main([cmd, ...args]) {
     const overrides = validateOverrides(await readJSON(overridePath,emptyOverrides()));
     if (cmd === 'merge' || cmd === 'all') {
       const previous = await readJSON(merged,null);
-      bp = merge(await readJSON(generated),overrides,previous,baseline);
+      const probes = validateProbeStore(await readJSON(probePath,{version:'1.0',links:{}}));
+      bp = merge(await readJSON(generated),overrides,previous,baseline,probes.links);
       if (cmd === 'merge') {
         if (baseline) bp = score(bp,baseline);
         await writeJSON(merged,bp);
@@ -87,7 +118,8 @@ async function main([cmd, ...args]) {
       bp = score(bp,baseline);
       if (!baseline && previousDelta) bp.scores.delta = previousDelta;
       if (cmd === 'all' || opts['--write']) await writeJSON(merged,bp);
-      console.log(`Overall ${bp.scores.overall} | App ${bp.scores.layers.app} | Infra ${bp.scores.layers.infra} | Network ${bp.scores.layers.network}`);
+      const layerScore = l => bp.scores.assessed[l] ? bp.scores.layers[l] : 'not assessed';
+      console.log(`Overall ${Object.values(bp.scores.assessed).some(Boolean) ? bp.scores.overall : 'not assessed'} | App ${layerScore('app')} | Infra ${layerScore('infra')} | Connectivity ${layerScore('network')}`);
       if (bp.scores.delta) console.log(`Delta: ${JSON.stringify(bp.scores.delta)}`);
       for (const g of bp.gaps.filter(g => !g.dismissed).slice(0,3)) console.log(`${g.severity}: ${g.id} — ${g.title}`);
       if (minimum !== null && bp.scores.overall < minimum) {

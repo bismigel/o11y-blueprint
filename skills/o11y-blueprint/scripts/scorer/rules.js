@@ -22,10 +22,56 @@ const network = [
   ['flow_logs',30,'Enable network flow logs','Traffic denied or lost between services can be invisible from application logs.', 'resource "aws_flow_log" "vpc" {\n  vpc_id               = aws_vpc.main.id\n  traffic_type         = "ALL"\n  log_destination_type = "s3"\n  log_destination      = aws_s3_bucket.network_logs.arn\n}'],
 ];
 export const RULES = { app, infra, network };
+// Infra v3: runtime telemetry only. Probe/limits/scrape safeguards (infra above) are
+// observed but not scored. Fix snippets name the actual measurements/bindings.
+export const INFRA_HOST = [
+  ['cpu_metrics',35,'Measure host CPU','Without host CPU telemetry, saturation cannot be distinguished from application load.','node_cpu_seconds_total{instance="$host", mode!="idle"}'],
+  ['memory_metrics',30,'Measure host memory','Without host memory telemetry, pressure and OOM risk are invisible until failure.','node_memory_MemAvailable_bytes{instance="$host"}'],
+  ['filesystem_metrics',35,'Measure host filesystem','A filling disk can degrade or stop writes without any application-level symptom.','node_filesystem_avail_bytes{instance="$host", mountpoint="/"} / node_filesystem_size_bytes{instance="$host", mountpoint="/"}'],
+];
+export const INFRA_RUNTIME = [
+  ['cpu_metrics',25,'Measure container/workload CPU','Without CPU telemetry, throttling and saturation cannot be correlated with customer impact.','container_cpu_usage_seconds_total{pod="$pod", container="$container"}'],
+  ['memory_metrics',25,'Measure container/workload memory','Without memory telemetry, working-set pressure and OOM-kill risk are invisible.','container_memory_working_set_bytes{pod="$pod", container="$container"}'],
+  ['restart_metrics',25,'Measure container restarts','Restarts are the clearest signal of crash-looping and OOM kills.','kube_pod_container_status_restarts_total{pod="$pod", container="$container"}'],
+  ['replica_metrics',25,'Measure workload replicas','Without replica telemetry, scale and availability of the workload are unknown.','kube_deployment_spec_replicas{deployment="$deployment"}'],
+  ['availability_metrics',25,'Measure workload availability','Without availability telemetry, a workload that is down but not restarting is invisible.','kube_pod_status_ready{pod="$pod"} == 1'],
+];
+export const LINK_CHECKS = [
+  ['reachability_metrics',50,'Measure link reachability','Without reachability telemetry, a broken connection looks like an application failure.','blackbox_exporter probe_success{instance="$endpoint", module="http_2xx"}'],
+  ['latency_metrics',50,'Measure link latency','Without latency telemetry, a slow dependency is indistinguishable from a healthy one.','blackbox_exporter probe_duration_seconds{instance="$endpoint", module="http_2xx"}'],
+  ['tls_expiry_alert',35,'Alert before TLS certificates expire','An expired certificate can take an otherwise healthy connection offline.','- alert: TLSCertificateExpiring\n  expr: probe_ssl_earliest_cert_expiry - time() < 14 * 86400\n  for: 15m'],
+  ['dns_monitoring',15,'Monitor DNS resolution','Without DNS monitoring, name-resolution failures look like downstream outages.','blackbox_exporter probe_success{instance="$endpoint", module="dns"}'],
+];
+const linkFix = (id, link) => {
+  const [,, ,why, fallback] = LINK_CHECKS.find(r => r[0] === id) ?? [];
+  if (id === 'dns_monitoring') return fallback;
+  if (id === 'tls_expiry_alert') return fallback;
+  const host = link?.endpoint?.host ?? '$endpoint';
+  const scheme = link?.endpoint?.scheme ?? (link?.tls === 'yes' ? 'https' : 'http');
+  return id === 'reachability_metrics'
+    ? `blackbox_exporter probe_success{instance="${host}", module="${scheme}_2xx"}  # scrape ${scheme}://${host}`
+    : `blackbox_exporter probe_duration_seconds{instance="${host}", module="${scheme}_2xx"}  # scrape ${scheme}://${host}`;
+};
 export const TRACE = ['trace_propagated',20,'Propagate trace context on this call','Missing context breaks the end-to-end trace, hiding where the journey slowed or failed.', 'const headers = {};\npropagation.inject(context.active(), headers);\nawait fetch(url, { headers });'];
 
-export function fixFor(rule, node, edge) {
+export function fixFor(rule, node, edge, link) {
   const [id,,,,fallback] = rule;
+  if (link || id === 'dns_monitoring' || (['reachability_metrics','latency_metrics'].includes(id) && edge?.id === undefined && node?.runtime === undefined && link !== undefined)) return linkFix(id, link);
+  if (['reachability_metrics','latency_metrics','dns_monitoring'].includes(id)) return linkFix(id, node);
+  if (node?.runtime) {
+    const rt = node.runtime;
+    if (rt.type === 'host') {
+      if (id === 'cpu_metrics') return 'node_cpu_seconds_total{instance="$host", mode!="idle"}';
+      if (id === 'memory_metrics') return 'node_memory_MemAvailable_bytes{instance="$host"}';
+      if (id === 'filesystem_metrics') return 'node_filesystem_avail_bytes{instance="$host", mountpoint="/"} / node_filesystem_size_bytes{instance="$host", mountpoint="/"}';
+    } else {
+      if (id === 'cpu_metrics') return 'container_cpu_usage_seconds_total{pod="$pod", container="$container"}';
+      if (id === 'memory_metrics') return 'container_memory_working_set_bytes{pod="$pod", container="$container"}';
+      if (id === 'restart_metrics') return 'kube_pod_container_status_restarts_total{pod="$pod", container="$container"}';
+      if (id === 'replica_metrics') return 'kube_deployment_spec_replicas{deployment="$deployment"}';
+      if (id === 'availability_metrics') return 'kube_pod_status_ready{pod="$pod"} == 1';
+    }
+  }
   const kind = node.kind ?? '';
   if (kind === 'compose-service' || kind === 'compose') {
     if (id === 'readiness_probe' || id === 'liveness_probe') return 'healthcheck:\n  test: ["CMD", "curl", "-f", "http://localhost:8080/healthz"]\n  interval: 10s\n  timeout: 3s\n  retries: 3';

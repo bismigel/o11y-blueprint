@@ -8,6 +8,7 @@ import { detectServices, detectServiceObs, bindAlerts, kindForDest, slug } from 
 import { detectInfra } from './infra.js';
 import { detectNetwork } from './network.js';
 import { layout } from './layout.js';
+import { connectivityAlerts } from '../connectivity.js';
 const SKIP_DIRS = new Set(['.git', '.o11y-blueprint', 'node_modules', 'vendor', '.terraform', '.venv', 'dist', 'coverage']);
 const MAX_FILE = 2 * 1024 * 1024;
 const ALLOW = /\.(mjs|cjs|js|ts|tsx|jsx|py|go|ya?ml|json|tf|conf|sh|toml|md)$/i;
@@ -22,7 +23,7 @@ async function walk(root, dir, out) {
     let st; try { st = await lstat(join(root, rel)); } catch { continue; }
     if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) await walk(root, rel, out);
-    else if (st.isFile() && st.size <= MAX_FILE && ALLOW.test(e.name)) {
+    else if (st.isFile() && st.size <= MAX_FILE && (ALLOW.test(e.name) || /^(?:Dockerfile|Containerfile)(?:\.[\w-]+)?$/i.test(e.name))) {
       try {
         const buf = await readFile(join(root, rel));
         if (buf.includes(0)) continue;
@@ -80,12 +81,14 @@ export async function scan(root) {
     source_files: s.source_files, runs_on: [],
     obs: detectServiceObs(s.srcFiles, detectors, bindAlerts(s, files), s.files),
   }));
-  const infraNodes = dedupNodes(detectInfra(files));
+  const infraNodes = dedupNodes(detectInfra(files,services));
   const netNodes = dedupNodes(detectNetwork(files));
   // runs_on: app -> infra workload matching name or label app/name.
   for (const s of services) {
     const app = appNodes.find(a => a.id === s.id);
-    app.runs_on = infraNodes.filter(n => n._names.includes(s.id) || n._labels?.app === s.id || n._labels?.name === s.id || n._labels?.service === s.id).map(n => n.id);
+    const matched = infraNodes.filter(n => n._names.includes(s.id) || n._labels?.app === s.id || n._labels?.name === s.id || n._labels?.service === s.id);
+    app.runs_on = matched.filter(n=>n.runtime?.type!=='template').map(n=>n.id);
+    if (matched.some(n=>n.runtime?.type==='template')) app.built_from=matched.filter(n=>n.runtime?.type==='template').map(n=>n.id);
   }
   const edges = []; const seen = new Set();
   const addEdge = (e) => {
@@ -100,7 +103,7 @@ export async function scan(root) {
   const externalNode = (kind, serviceName, destKey) => {
     const key = `${kind}:${slug(destKey || serviceName)}`;
     if (!extSeen.has(key)) {
-      const node = { id: `infra-${kind}-${slug(destKey || serviceName)}`, label: `${kind} ${destKey || serviceName}`, description: `External ${kind} dependency ${destKey || serviceName} of ${serviceName}`, service: slug(destKey || serviceName), kind, zone: 'default', pos: { x: 0, y: 0, w: 180, h: 120 }, pinned: false, source_files: [], runs_on: [], obs: { evidence: {} }, _names: [slug(destKey || serviceName), String(destKey || serviceName).toLowerCase()], _labels: {} };
+      const node = { id: `infra-${kind}-${slug(destKey || serviceName)}`, label: `${kind} ${destKey || serviceName}`, description: `External ${kind} dependency ${destKey || serviceName} of ${serviceName}`, service: slug(destKey || serviceName), kind, zone: 'default', pos: { x: 0, y: 0, w: 180, h: 120 }, pinned: false, source_files: [], runs_on: [], obs: { cpu_metrics:false, memory_metrics:false, restart_metrics:false, replica_metrics:false, availability_metrics:false, filesystem_metrics:false, evidence: {} }, runtime: { type:'external', platform:'external', containers:[] }, _names: [slug(destKey || serviceName), String(destKey || serviceName).toLowerCase()], _labels: {} };
       extSeen.set(key, node); infraNodes.push(node);
     }
     return extSeen.get(key);
@@ -130,36 +133,27 @@ export async function scan(root) {
       const key = `${call.dest}|${kindForDest(call)}`;
       if (done.has(key)) continue; done.add(key);
       const target = resolveDest(call) || externalNode(kindForDest(call), s.name, call.dest);
-      addEdge({ from: s.id, to: target.id, protocol: kindForDest(call), trace_propagated: call.trace_propagated, network_via: netViaFor(target), evidence: call.trace_propagated ? { trace_propagated: call.evidence, link: call.evidence } : { link: call.evidence } });
+      addEdge({ from: s.id, to: target.id, protocol: kindForDest(call), trace_propagated: call.trace_propagated, ...(call.endpoint ? { endpoint:call.endpoint } : { connection_unbound:true }), network_via: netViaFor(target), evidence: call.trace_propagated ? { trace_propagated: call.evidence, link: call.evidence } : { link: call.evidence } });
     }
   }
   // Native network edges only between actual nodes.
   for (const n of netNodes) {
     if (n.kind === 'ingress' || n.kind === 'gateway' || n.kind === 'httproute') {
       for (const b of n._backends || []) {
-        const svc = netByName.get(b);
-        if (svc?.kind === 'service') addEdge({ from: n.id, to: svc.id, protocol: 'http', trace_propagated: false, network_via: [], evidence: { link: n._backendEvidence?.[b] } });
-        else { const target = infraByName.get(b) || appByName.get(slug(b)); if (target) addEdge({ from: n.id, to: target.id, protocol: 'http', trace_propagated: false, network_via: [], evidence: {} }); }
+        const svc = netByName.get(b); const tls = n._backendTls?.[b];
+        if (svc?.kind === 'service') addEdge({ from: n.id, to: svc.id, protocol: 'http', trace_propagated: false, ...(tls ? { tls } : {}), network_via: [], evidence: { link: n._backendEvidence?.[b] } });
+        else { const target = infraByName.get(b) || appByName.get(slug(b)); if (target) addEdge({ from: n.id, to: target.id, protocol: 'http', trace_propagated: false, ...(tls ? { tls } : {}), network_via: [], evidence: { link:n._backendEvidence?.[b] } }); }
       }
     }
     if (n.kind === 'networkpolicy' && n._selector) {
       for (const svc of netNodes) {
         if (svc.kind === 'service' && svc._selector && matches(n._selector,svc._selector)) {
-          addEdge({ from: n.id, to: svc.id, protocol: 'network', trace_propagated: false, network_via: [], evidence: { link: n._resourceEvidence } });
+          addEdge({ from: n.id, to: svc.id, protocol: 'network', relation: 'policy_support', trace_propagated: false, network_via: [], evidence: { link: n._resourceEvidence } });
         }
       }
     }
   }
-  // Project runtime dependencies onto the Infra layer when workload links are known.
-  for (const e of [...edges]) {
-    const fromApp = appByName.get(e.from);
-    if (!fromApp) continue;
-    const targets = appByName.get(e.to)?.runs_on ?? (infraNodes.some(n => n.id === e.to) ? [e.to] : []);
-    for (const from of fromApp.runs_on) for (const to of targets) {
-      if (from !== to) addEdge({ ...e, from, to });
-    }
-  }
-  for (const n of [...appNodes, ...infraNodes, ...netNodes]) { delete n._names; delete n._labels; delete n._hosts; delete n._selector; delete n._backends; delete n._backendEvidence; delete n._resourceEvidence; }
+  for (const n of [...appNodes, ...infraNodes, ...netNodes]) { delete n._names; delete n._labels; delete n._hosts; delete n._selector; delete n._backends; delete n._backendEvidence; delete n._resourceEvidence; delete n._backendTls; }
   const layerOf = new Map();
   for (const n of appNodes) layerOf.set(n.id, 'app');
   for (const n of infraNodes) layerOf.set(n.id, 'infra');
@@ -172,7 +166,7 @@ export async function scan(root) {
   for (const e of edges) layers[layerOf.get(e.from) || 'app'].edges.push(e);
   for (const l of Object.values(layers)) { const s = new Set(); l.edges = l.edges.filter(e => s.has(e.id) ? false : (s.add(e.id), true)); }
   layout(layers);
-  const blueprint = { version: '1.0', project: (typeof config.project === 'string' && config.project) || basename(root.replace(/\/+$/, '')) || 'app', journeys: [], layers };
+  const blueprint = { version: '1.0', project: (typeof config.project === 'string' && config.project) || basename(root.replace(/\/+$/, '')) || 'app', journeys: [], layers, connectivity_alerts:connectivityAlerts(files) };
   if (Object.hasOwn(config,'weights')) blueprint.weights = config.weights;
   return blueprint;
 }

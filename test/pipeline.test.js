@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { promisify } from 'node:util';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -43,6 +45,14 @@ test('scan has scoped file:line evidence and custom wrapper configuration', asyn
   assert.equal(ingress.obs.tls_expiry_alert,false);
   assert.equal(node(b,'network','net-tf-aws-flow-log-checkout-vpc').obs.flow_logs,true);
   assert.equal(runtime.obs.readiness_probe,true);
+  assert.equal(runtime.runtime.type,'workload');
+  assert.equal(runtime.runtime.platform,'kubernetes');
+  assert.equal(runtime.runtime.containers[0].name,'checkout-api');
+  assert.equal(runtime.runtime.placement,undefined);
+  assert.equal(runtime.obs.cpu_metrics,true);
+  assert.equal(runtime.obs.memory_metrics,false);
+  assert.equal(node(b,'infra','infra-deployment-payments-api').obs.cpu_metrics,false);
+  assert.equal(b.layers.infra.edges.length,0);
   const edge=b.layers.app.edges.find(e=>e.from===checkout.id&&e.to===payments.id);
   assert.equal(edge.trace_propagated,true);
   assert.ok(edge.network_via.includes('net-service-payments-api'));
@@ -79,7 +89,7 @@ test('override persistence, stable unpinned layout, baseline diffs, and CI gate'
   run('score',root,'--write','--baseline',baseline);
   run('build',root);
   const after=await merged(), checkout=node(after,'app','checkout-api');
-  const gap='network:net-ingress-checkout-gateway:tls_expiry_alert';
+  const gap='network:edge-web-app-checkout-api-http:latency_metrics';
   assert.deepEqual(checkout.pos,{x:140,y:230,w:180,h:105});
   assert.equal(checkout.pinned,true);
   assert.equal(checkout.obs.slo_defined,true);
@@ -111,29 +121,90 @@ test('override persistence, stable unpinned layout, baseline diffs, and CI gate'
   assert.match(rejected.stderr,/reason/);
 });
 
-test('an actual scoped alert change resolves its gap without granting unrelated coverage', async t=>{
+test('TLS alert scope follows a real HTTPS link, not unrelated Kubernetes resources', async t=>{
   const {temp,root,path,merged}=await setup(t);
+  const web=join(root,'services','web-app','index.js');
+  const code=await readFile(web,'utf8');
+  assert.match(code,/http:\/\/checkout-api/);
+  await writeFile(web,code.replace('http://checkout-api','https://checkout-api'));
   run('all',root);
-  const before=await merged();
+  const before=await merged(), linkId='edge-web-app-checkout-api-http', tls='network:'+linkId+':tls_expiry_alert';
   const baseline=join(temp,'before.json');
   await cp(path('blueprint.json'),baseline);
-  const tls='network:net-ingress-checkout-gateway:tls_expiry_alert';
+  assert.equal(before.connectivity.links.find(l=>l.id===linkId).tls,'yes');
+  assert.ok(before.gaps.some(g=>g.id===tls));
+  assert.ok(!before.gaps.some(g=>g.id.startsWith('network:net-networkpolicy-')));
+  assert.ok(!before.gaps.some(g=>g.id==='network:net-service-payments-api:tls_expiry_alert'));
   await writeFile(join(root,'prometheus','tls.yaml'),[
     'groups:',
     '- name: platform-probes',
     '  rules:',
     '  - alert: CheckoutCertificateExpiring',
-    '    expr: probe_ssl_earliest_cert_expiry - time() < 1209600',
-    '    labels: {service: checkout-gateway}',
+    '    expr: probe_ssl_earliest_cert_expiry{o11y_link="edge-web-app-checkout-api-http"} - time() < 1209600',
   ].join('\n'));
   run('all',root,'--baseline',baseline);
   const after=await merged();
-  assert.equal(node(after,'network','net-ingress-checkout-gateway').obs.evidence.tls_expiry_alert,'prometheus/tls.yaml:4');
-  assert.equal(node(after,'network','net-service-payments-api').obs.tls_expiry_alert,false);
+  assert.equal(after.connectivity.links.find(l=>l.id===linkId).obs.evidence.tls_expiry_alert,'prometheus/tls.yaml:5');
   assert.ok(after.scores.delta.resolved_gaps.includes(tls));
   assert.ok(after.scores.layers.network>before.scores.layers.network);
-  assert.ok(after.scores.delta.improved_nodes.includes('net-ingress-checkout-gateway'));
-  assert.ok(after.scores.overall>=before.scores.overall); // Overall is rounded to a whole point.
+  assert.ok(after.scores.delta.changed_links.includes(linkId));
+});
+
+test('probe is opt-in, targeted, does not follow redirects, and never earns monitoring score', async t=>{
+  const {root,path,merged}=await setup(t);
+  const seen=[];
+  const server=createServer((req,res)=>{
+    seen.push([req.method,req.url]);
+    res.writeHead(302,{Location:'/other'});
+    res.end();
+  });
+  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const url='http://127.0.0.1:'+server.address().port+'/operator-only';
+  const id='edge-web-app-checkout-api-http';
+  run('all',root);
+  const before=await merged();
+  assert.match(run('probe',root,'--list'),new RegExp(id));
+  assert.deepEqual(seen,[]);
+  assert.equal(before.connectivity.links.find(l=>l.id===id).live,undefined);
+  const invalid=spawnSync(process.execPath,[CLI,'probe',root,'--link',id,'--target',url+'?token=no']);
+  assert.equal(invalid.status,1);
+  assert.deepEqual(seen,[]);
+  const {stdout}=await promisify(execFile)(process.execPath,[CLI,'probe',root,'--link',id,'--target',url]);
+  assert.match(stdout,/PASS HTTP reachability/);
+  assert.deepEqual(seen,[['HEAD','/operator-only']]);
+  const stored=await json(path('blueprint.probes.json'));
+  assert.equal(stored.links[id].target,new URL(url).origin);
+  assert.equal(stored.links[id].checks.find(c=>c.kind==='Endpoint health').status,'unknown');
+  run('all',root);
+  const after=await merged();
+  assert.ok(after.connectivity.links.find(l=>l.id===id).live);
+  assert.deepEqual(after.scores,before.scores);
+  assert.deepEqual(after.gaps,before.gaps);
+
+  // Missing kubectl must turn into unknown, not a synthetic pass or an external call.
+  const kubernetes=await promisify(execFile)(process.execPath,[CLI,'probe',root,'--link',id,
+    '--kube-context','approved-context','--namespace','checkout','--service','checkout-api'],{env:{...process.env,PATH:''}});
+  assert.match(kubernetes.stdout,/UNKNOWN Service endpoints: kubectl is not installed/);
+});
+
+test('an app-only repo does not imply a running host, measured infrastructure, or tested paths', async t=>{
+  const root=await mkdtemp(join(tmpdir(),'o11y-app-only-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  await writeFile(join(root,'index.js'),"const express = require('express');\nconst app = express();\napp.get('/health', handler);\n");
+  await writeFile(join(root,'Dockerfile'),'FROM node:18-alpine AS builder\n');
+  run('all',root);
+  const model=await json(join(root,'.o11y-blueprint','blueprint.json'));
+  const app=model.layers.app.nodes[0], template=model.layers.infra.nodes[0];
+  assert.equal(template.runtime.type,'template');
+  assert.deepEqual(app.built_from,[template.id]);
+  assert.deepEqual(app.runs_on,[]);
+  assert.equal(template.runtime.placement,undefined);
+  assert.equal(model.scores.assessed.infra,0);
+  assert.equal(model.scores.assessed.network,0);
+  assert.equal(model.scores.overall,model.scores.layers.app);
+  assert.deepEqual(model.connectivity.links,[]);
+  assert.ok(model.gaps.every(g=>g.layer==='app'));
 });
 
 test('report is offline and importable-shape Grafana dashboards preserve topology', async t=>{
@@ -167,7 +238,7 @@ test('report is offline and importable-shape Grafana dashboards preserve topolog
     for(const n of source.nodes){
       const e=rootFrame.elements.find(e=>e.name===n.id);
       assert.deepEqual(e.placement,{left:n.pos.x,top:n.pos.y,width:n.pos.w,height:n.pos.h});
-      assert.ok(p.targets.some(t=>t.legendFormat===n.id));
+      assert.equal(p.targets.some(t=>t.legendFormat===n.id),Object.hasOwn(b.scores.nodes,n.id));
       assert.equal(e.links.length,2);
     }
     assert.equal(p.datasource.uid,'${DS_PROMETHEUS}');

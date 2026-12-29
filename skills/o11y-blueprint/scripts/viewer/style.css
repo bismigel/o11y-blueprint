@@ -53,6 +53,16 @@ p + p{margin-top:.65rem}
 .toolbar > button{font-size:.8rem;color:var(--muted)}
 .canvas{flex:1;min-height:0;position:relative;overflow:hidden;touch-action:none}
 #graph{display:block;width:100%;height:100%;background-image:radial-gradient(var(--grid) 1px,transparent 1px);background-size:22px 22px}
+.canvas.board-mode{touch-action:pan-y}
+.connections{height:100%;overflow:auto;touch-action:pan-y;padding:24px 24px 80px}
+.connections > * + *{margin-top:.7rem}
+.connection-group{margin-top:1.4rem;max-width:850px}
+.connection-group h3{margin-bottom:.5rem}
+.connection-row{display:flex;justify-content:space-between;gap:1rem;width:100%;text-align:left;margin:.4rem 0;background:var(--panel)}
+.connection-row span{font-size:.85rem}
+@media(max-width:560px){.connection-row{display:grid;gap:.25rem}.connections{padding:16px 12px 36px}.coverage-grid strong{font-size:1rem}}
+.support-toggle{position:absolute;right:16px;bottom:15px;z-index:2;background:var(--panel)}
+.canvas:has(#support-toggle:not([hidden])) .map-key{bottom:62px}
 .map-intro,.tourbar{position:absolute;z-index:1;top:13px;left:22px;max-width:min(480px,calc(100% - 44px))}
 .map-intro{pointer-events:none;background:var(--bg);padding:8px 15px 9px 0;border-radius:10px}
 .map-intro h2{font-size:1.3rem;margin:.23rem 0 .2rem}
