@@ -60,6 +60,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /api/blueprint", s.handleBlueprint)
 	mux.HandleFunc("GET /api/gaps", s.handleGaps)
+	mux.HandleFunc("GET /api/gaps/diff", s.handleGapDiff)
 	mux.HandleFunc("GET /api/export/markdown", s.handleExportMarkdown)
 	mux.HandleFunc("POST /api/fix", s.guardWrite(s.handleFix))
 	mux.HandleFunc("POST /api/fix/stream", s.guardWrite(s.handleFixStream))
@@ -366,6 +367,37 @@ func (s *Server) handleOpenPR(w http.ResponseWriter, r *http.Request) {
 		"output": out,
 		"gap":    updated,
 	})
+}
+
+func (s *Server) handleGapDiff(w http.ResponseWriter, r *http.Request) {
+	gapID := strings.TrimSpace(r.URL.Query().Get("gap_id"))
+	if gapID == "" {
+		writeErr(w, http.StatusBadRequest, "gap_id is required")
+		return
+	}
+	ctx := r.Context()
+	gap, err := s.Store.GetGap(ctx, gapID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "gap not found: "+gapID)
+		return
+	}
+	var repoDirs []string
+	if proj, err := s.Store.ActiveProject(ctx); err == nil && proj != nil {
+		for _, src := range proj.Sources {
+			if src.Role == "app" || src.Role == "gitops" || src.Role == "infra" {
+				repoDirs = append(repoDirs, src.Path)
+			}
+		}
+	}
+	if active := s.activeRepoPath(ctx); active != "" {
+		repoDirs = append(repoDirs, active)
+	}
+	diff, err := remediate.GetGapDiff(ctx, repoDirs, *gap)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, diff)
 }
 
 func (s *Server) handleFixStream(w http.ResponseWriter, r *http.Request) {

@@ -573,6 +573,97 @@ func PushAndOpenPR(ctx context.Context, repoDirs []string, gap model.Gap) (strin
 	return strings.TrimSpace(string(out)), strings.TrimSpace(pushOut), nil
 }
 
+// GapDiff holds the git diff for a gap's fix branch so the UI can render a GitHub-style diff view.
+type GapDiff struct {
+	Branch        string `json:"branch"`
+	RepoPath      string `json:"repo_path"`
+	CommitSHA     string `json:"commit_sha,omitempty"`
+	CommitSubject string `json:"commit_subject,omitempty"`
+	DiffStat      string `json:"diff_stat,omitempty"`
+	DiffPatch     string `json:"diff_patch"`
+}
+
+// GetGapDiff locates the local or remote fix branch for gap across repoDirs and returns its unified diff.
+func GetGapDiff(ctx context.Context, repoDirs []string, gap model.Gap) (*GapDiff, error) {
+	var branch string
+	if strings.HasPrefix(gap.PRURL, "branch:") {
+		branch = strings.TrimSpace(strings.TrimPrefix(gap.PRURL, "branch:"))
+	} else {
+		branch = "o11y/fix-" + probes.Slug(gap.ID)
+	}
+	if branch == "" {
+		return nil, fmt.Errorf("no branch associated with gap %s", gap.ID)
+	}
+
+	var repoDir, ref string
+	seen := map[string]bool{}
+	for _, dir := range repoDirs {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		checkDir := dir
+		if info, err := os.Stat(checkDir); err == nil && !info.IsDir() {
+			checkDir = filepath.Dir(checkDir)
+		}
+		top, err := runGit(ctx, checkDir, "rev-parse", "--show-toplevel")
+		if err != nil {
+			continue
+		}
+		top = strings.TrimSpace(top)
+		if seen[top] {
+			continue
+		}
+		seen[top] = true
+		if _, err := runGit(ctx, top, "rev-parse", "--verify", "refs/heads/"+branch); err == nil {
+			repoDir = top
+			ref = "refs/heads/" + branch
+			break
+		}
+		if _, err := runGit(ctx, top, "rev-parse", "--verify", "refs/remotes/origin/"+branch); err == nil {
+			repoDir = top
+			ref = "refs/remotes/origin/" + branch
+			break
+		}
+	}
+	if repoDir == "" {
+		return nil, fmt.Errorf("branch %q not found in attached repositories", branch)
+	}
+
+	// Pick base ref: prefer main, master, then HEAD.
+	base := "HEAD"
+	for _, cand := range []string{"main", "master", "origin/main", "origin/master"} {
+		if _, err := runGit(ctx, repoDir, "rev-parse", "--verify", cand); err == nil {
+			base = cand
+			break
+		}
+	}
+
+	diffRange := base + "..." + ref
+	diffPatch, _ := runGit(ctx, repoDir, "diff", "--no-color", diffRange)
+	diffStat, _ := runGit(ctx, repoDir, "diff", "--stat", diffRange)
+	if strings.TrimSpace(diffPatch) == "" {
+		// Fallback if branch is already merged into base: show the tip commit itself.
+		diffPatch, _ = runGit(ctx, repoDir, "show", "--no-color", "--format=", ref)
+		diffStat, _ = runGit(ctx, repoDir, "show", "--stat", "--format=", ref)
+	}
+	if len(diffPatch) > 48000 {
+		diffPatch = diffPatch[:48000] + "\n... (diff truncated)\n"
+	}
+
+	sha, _ := runGit(ctx, repoDir, "rev-parse", "--short", ref)
+	subj, _ := runGit(ctx, repoDir, "log", "-1", "--format=%s", ref)
+
+	return &GapDiff{
+		Branch:        branch,
+		RepoPath:      repoDir,
+		CommitSHA:     strings.TrimSpace(sha),
+		CommitSubject: strings.TrimSpace(subj),
+		DiffStat:      strings.TrimSpace(diffStat),
+		DiffPatch:     strings.TrimSpace(diffPatch),
+	}, nil
+}
+
 func parseOutcome(raw string) piFixOutcome {
 	var out piFixOutcome
 	if m := jsonFenceRe.FindStringSubmatch(raw); len(m) == 2 {

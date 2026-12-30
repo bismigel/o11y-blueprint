@@ -82,6 +82,9 @@
   // Agent Fix modal state
   let showFixModal = $state(false);
   let showGapDetailModal = $state(false);
+  let gapDiffData = $state(null);
+  let gapDiffLoading = $state(false);
+  let gapDiffErr = $state('');
   let fixTargetGap = $state(null);
   let fixModelChoice = $state('');
   let fixRepoChoice = $state('');
@@ -1010,18 +1013,100 @@
     fixBranchName ? `git -C ${fixResultForModal.repo_path || '.'} merge ${fixBranchName}` : ''
   );
 
-  // Color-coded unified diff lines (avoids {@const} in the template).
-  const fixDiffLines = $derived.by(() => {
-    const patch = fixResultForModal?.diff_patch || '';
-    if (!patch) return [];
-    return patch.split('\n').map((ln) => {
-      let cls = '';
-      if (ln.startsWith('@@')) cls = 'diff-hunk';
-      else if (ln.startsWith('+++') || ln.startsWith('---')) cls = '';
-      else if (ln.startsWith('+')) cls = 'diff-add';
-      else if (ln.startsWith('-')) cls = 'diff-del';
-      return { ln, cls };
-    });
+  // Parse unified git diff into structured GitHub-style file/hunk/row objects.
+  function parseGitHubDiff(patch) {
+    if (!patch || !patch.trim()) return [];
+    const files = [];
+    let curFile = null;
+    let curHunk = null;
+    let oldLine = 0;
+    let newLine = 0;
+
+    for (const raw of patch.split('\n')) {
+      if (raw.startsWith('diff --git ')) {
+        const m = raw.match(/^diff --git a\/(.+?) b\/(.+)$/);
+        curFile = {
+          file: m ? m[2] : raw.slice(11),
+          status: 'Modified',
+          additions: 0,
+          deletions: 0,
+          hunks: [],
+        };
+        files.push(curFile);
+        curHunk = null;
+        continue;
+      }
+      if (!curFile) {
+        if (raw.startsWith('+++ b/')) {
+          curFile = { file: raw.slice(6), status: 'Modified', additions: 0, deletions: 0, hunks: [] };
+          files.push(curFile);
+        }
+        continue;
+      }
+      if (raw.startsWith('new file mode')) { curFile.status = 'Added'; continue; }
+      if (raw.startsWith('deleted file mode')) { curFile.status = 'Deleted'; continue; }
+      if (raw.startsWith('index ') || raw.startsWith('--- ') || raw.startsWith('+++ ')) continue;
+      if (raw.startsWith('@@')) {
+        const hm = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
+        oldLine = hm ? Number(hm[1]) : 1;
+        newLine = hm ? Number(hm[2]) : 1;
+        curHunk = { header: raw, rows: [] };
+        curFile.hunks.push(curHunk);
+        continue;
+      }
+      if (!curHunk) continue;
+      if (raw.startsWith('+')) {
+        curFile.additions += 1;
+        curHunk.rows.push({ oldNum: '', newNum: newLine++, type: 'add', sign: '+', text: raw.slice(1) });
+      } else if (raw.startsWith('-')) {
+        curFile.deletions += 1;
+        curHunk.rows.push({ oldNum: oldLine++, newNum: '', type: 'del', sign: '-', text: raw.slice(1) });
+      } else if (raw.startsWith('\\')) {
+        curHunk.rows.push({ oldNum: '', newNum: '', type: 'ctx', sign: '', text: raw });
+      } else {
+        const txt = raw.startsWith(' ') ? raw.slice(1) : raw;
+        curHunk.rows.push({ oldNum: oldLine++, newNum: newLine++, type: 'ctx', sign: ' ', text: txt });
+      }
+    }
+    return files;
+  }
+
+  const fixDiffFiles = $derived(parseGitHubDiff(fixResultForModal?.diff_patch || ''));
+  const gapDetailDiffPatch = $derived(
+    gapDiffData?.diff_patch ||
+    (lastFixResult && selectedGap && lastFixResult.gap_id === selectedGap.id ? lastFixResult.diff_patch : '') ||
+    ''
+  );
+  const gapDetailDiffFiles = $derived(parseGitHubDiff(gapDetailDiffPatch));
+
+  async function loadGapDiff(gap) {
+    gapDiffData = null;
+    gapDiffErr = '';
+    if (!gap || isOfflineHydrated()) return;
+    if (!gap.pr_url && gap.status !== 'agent_in_progress') return;
+    gapDiffLoading = true;
+    try {
+      const res = await fetch('/api/gaps/diff?gap_id=' + encodeURIComponent(gap.id));
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        gapDiffErr = d.error || '';
+        return;
+      }
+      gapDiffData = await res.json();
+    } catch (e) {
+      gapDiffErr = e.message;
+    } finally {
+      gapDiffLoading = false;
+    }
+  }
+
+  $effect(() => {
+    if (showGapDetailModal && selectedGap) {
+      loadGapDiff(selectedGap);
+    } else if (!showGapDetailModal) {
+      gapDiffData = null;
+      gapDiffErr = '';
+    }
   });
 
   $effect(() => {
@@ -2460,21 +2545,68 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
         </div>
       {/if}
 
-      {#if lastFixResult && lastFixResult.gap_id === selectedGap.id}
+      {#if gapDiffLoading}
+        <div class="card" style="font-size:12px;color:var(--muted);">Loading git diff…</div>
+      {:else if gapDetailDiffFiles.length > 0}
         <div class="card">
-          <strong style="font-size:12px;">Latest Agent Fix Diff</strong>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:12px;">Changes ({gapDetailDiffFiles.length} {gapDetailDiffFiles.length === 1 ? 'file' : 'files'})</strong>
+              {#if gapDiffData?.commit_sha}
+                <span class="pill" style="font-family:var(--mono);">{gapDiffData.commit_sha}</span>
+              {/if}
+              {#if gapDiffData?.branch}
+                <span style="font-size:11px;color:var(--muted);font-family:var(--mono);">{gapDiffData.branch}</span>
+              {/if}
+            </div>
+            <button style="padding:2px 8px;font-size:11px;" onclick={() => copyText(gapDetailDiffPatch, 'Unified diff')}>Copy Diff</button>
+          </div>
+          <div class="gh-diff-wrap">
+            {#each gapDetailDiffFiles as f (f.file)}
+              <div class="gh-diff-file">
+                <div class="gh-diff-header">
+                  <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                    <span class="gh-diff-filename">{f.file}</span>
+                    <span class="pill" style="font-size:10px;">{f.status}</span>
+                  </div>
+                  <div class="gh-diff-stats">
+                    <span class="stat-add">+{f.additions}</span>
+                    <span class="stat-del">-{f.deletions}</span>
+                  </div>
+                </div>
+                <div class="gh-diff-scroll">
+                  <table class="gh-diff-table">
+                    <tbody>
+                      {#each f.hunks as h, hi (hi)}
+                        <tr class="row-hunk">
+                          <td class="ln">…</td>
+                          <td class="ln">…</td>
+                          <td class="sign"></td>
+                          <td class="code">{h.header}</td>
+                        </tr>
+                        {#each h.rows as r, ri (ri)}
+                          <tr class={r.type === 'add' ? 'row-add' : r.type === 'del' ? 'row-del' : ''}>
+                            <td class="ln">{r.oldNum}</td>
+                            <td class="ln">{r.newNum}</td>
+                            <td class="sign">{r.sign}</td>
+                            <td class="code">{r.text}</td>
+                          </tr>
+                        {/each}
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            {/each}
+          </div>
+        </div>
+      {:else if lastFixResult && lastFixResult.gap_id === selectedGap.id && lastFixResult.diff_stat}
+        <div class="card">
+          <strong style="font-size:12px;">Latest Agent Fix Summary</strong>
           {#if lastFixResult.summary}
             <div style="font-size:12px;margin-top:6px;">{lastFixResult.summary}</div>
           {/if}
-          {#if lastFixResult.diff_patch}
-            <div class="diff-viewer" style="margin-top:8px;">
-              {#each lastFixResult.diff_patch.split('\n') as line, idx (idx)}
-                <div class={diffLineClass(line)}>{line}</div>
-              {/each}
-            </div>
-          {:else if lastFixResult.diff_stat}
-            <pre class="code" style="margin-top:8px;">{lastFixResult.diff_stat}</pre>
-          {/if}
+          <pre class="code" style="margin-top:8px;">{lastFixResult.diff_stat}</pre>
         </div>
       {/if}
     </div>
@@ -2670,10 +2802,43 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
             </div>
           {/if}
 
-          {#if fixResultForModal.diff_patch}
-            <div class="diff-viewer">
-              {#each fixDiffLines as dl, i (i)}
-                <div class={dl.cls}>{dl.ln}</div>
+          {#if fixDiffFiles.length > 0}
+            <div class="gh-diff-wrap">
+              {#each fixDiffFiles as f (f.file)}
+                <div class="gh-diff-file">
+                  <div class="gh-diff-header">
+                    <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                      <span class="gh-diff-filename">{f.file}</span>
+                      <span class="pill" style="font-size:10px;">{f.status}</span>
+                    </div>
+                    <div class="gh-diff-stats">
+                      <span class="stat-add">+{f.additions}</span>
+                      <span class="stat-del">-{f.deletions}</span>
+                    </div>
+                  </div>
+                  <div class="gh-diff-scroll">
+                    <table class="gh-diff-table">
+                      <tbody>
+                        {#each f.hunks as h, hi (hi)}
+                          <tr class="row-hunk">
+                            <td class="ln">…</td>
+                            <td class="ln">…</td>
+                            <td class="sign"></td>
+                            <td class="code">{h.header}</td>
+                          </tr>
+                          {#each h.rows as r, ri (ri)}
+                            <tr class={r.type === 'add' ? 'row-add' : r.type === 'del' ? 'row-del' : ''}>
+                              <td class="ln">{r.oldNum}</td>
+                              <td class="ln">{r.newNum}</td>
+                              <td class="sign">{r.sign}</td>
+                              <td class="code">{r.text}</td>
+                            </tr>
+                          {/each}
+                        {/each}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
               {/each}
             </div>
           {:else if fixResultForModal.diff_stat}

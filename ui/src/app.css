@@ -832,6 +832,141 @@ textarea {
   background: rgba(56, 189, 248, 0.08);
 }
 
+/* GitHub-style diff viewer */
+.gh-diff-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+.gh-diff-file {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--code-bg);
+}
+.gh-diff-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.gh-diff-filename {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-all;
+}
+.gh-diff-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.gh-diff-stats .stat-add { color: #3fb950; }
+.gh-diff-stats .stat-del { color: #f85149; }
+:root.light .gh-diff-stats .stat-add { color: #1a7f37; }
+:root.light .gh-diff-stats .stat-del { color: #cf222e; }
+.gh-diff-scroll {
+  overflow-x: auto;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.gh-diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.gh-diff-table td {
+  padding: 0 8px;
+  vertical-align: top;
+  white-space: pre;
+}
+.gh-diff-table td.ln {
+  width: 1%;
+  min-width: 34px;
+  text-align: right;
+  color: var(--muted);
+  user-select: none;
+  opacity: 0.72;
+  border-right: 1px solid rgba(128, 128, 128, 0.14);
+}
+.gh-diff-table td.sign {
+  width: 1%;
+  min-width: 18px;
+  text-align: center;
+  user-select: none;
+  font-weight: 700;
+  padding: 0 4px;
+}
+.gh-diff-table td.code {
+  width: 98%;
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding-left: 6px;
+}
+.gh-diff-table tr.row-hunk {
+  background: rgba(56, 139, 253, 0.12);
+  color: var(--muted);
+}
+.gh-diff-table tr.row-hunk td.code {
+  color: #79c0ff;
+  font-size: 11px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+.gh-diff-table tr.row-add {
+  background: rgba(46, 160, 67, 0.16);
+}
+.gh-diff-table tr.row-add td.ln {
+  background: rgba(46, 160, 67, 0.22);
+  color: #7ee787;
+  opacity: 1;
+}
+.gh-diff-table tr.row-add td.sign { color: #3fb950; }
+.gh-diff-table tr.row-del {
+  background: rgba(248, 81, 73, 0.16);
+}
+.gh-diff-table tr.row-del td.ln {
+  background: rgba(248, 81, 73, 0.22);
+  color: #ffa198;
+  opacity: 1;
+}
+.gh-diff-table tr.row-del td.sign { color: #f85149; }
+
+:root.light .gh-diff-table tr.row-hunk {
+  background: #ddf4ff;
+}
+:root.light .gh-diff-table tr.row-hunk td.code {
+  color: #0969da;
+}
+:root.light .gh-diff-table tr.row-add {
+  background: #e6ffec;
+}
+:root.light .gh-diff-table tr.row-add td.ln {
+  background: #ccffd8;
+  color: #1a7f37;
+}
+:root.light .gh-diff-table tr.row-add td.sign { color: #1a7f37; }
+:root.light .gh-diff-table tr.row-del {
+  background: #ffebe9;
+}
+:root.light .gh-diff-table tr.row-del td.ln {
+  background: #ffd7d5;
+  color: #cf222e;
+}
+:root.light .gh-diff-table tr.row-del td.sign { color: #cf222e; }
+
 .selected-gap-sticky {
   position: sticky;
   top: -12px;
