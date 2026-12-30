@@ -817,10 +817,25 @@
     panning = false;
   }
 
+  function zoomAt(factor, clientX, clientY) {
+    const oldScale = scale;
+    const newScale = Math.max(0.35, Math.min(2.2, oldScale * factor));
+    if (newScale === oldScale) return;
+    if (canvasWrapEl) {
+      const rect = canvasWrapEl.getBoundingClientRect();
+      const mx = clientX !== undefined ? clientX - rect.left : rect.width / 2;
+      const my = clientY !== undefined ? clientY - rect.top : rect.height / 2;
+      const ratio = newScale / oldScale;
+      panX = mx - (mx - panX) * ratio;
+      panY = my - (my - panY) * ratio;
+    }
+    scale = newScale;
+  }
+
   function onWheel(e) {
     e.preventDefault();
-    const f = e.deltaY < 0 ? 1.08 : 0.92;
-    scale = Math.max(0.35, Math.min(2.0, scale * f));
+    const f = e.deltaY < 0 ? 1.1 : 0.91;
+    zoomAt(f, e.clientX, e.clientY);
   }
 
   function restoreLayout() {
@@ -1283,65 +1298,60 @@
 
 <div class="shell">
   <header class="topbar">
-    <div class="topbar-group">
-      <strong>◈ o11y-blueprint</strong>
+    <div class="topbar-group" style="min-width:0;">
+      <strong class="brand-title">◈ o11y-blueprint</strong>
       {#if projects.length > 1}
         <select
           value={project?.id || ''}
           onchange={(e) => switchProject(e.currentTarget.value)}
           disabled={busy === 'proj'}
           title="Switch active project"
-          style="max-width:170px;"
+          style="max-width:145px;"
         >
           {#each projects as p (p.id)}
-            <option value={p.id}>{p.name} ({p.sources?.length || 0})</option>
+            <option value={p.id}>{p.name}</option>
           {/each}
         </select>
       {/if}
       <button onclick={() => (showProjectModal = true)} title="Configure projects, repos, GitOps, infra, and runtime sync">
-        {projects.length > 1 ? 'Project Setup' : `Project: ${project?.name || blueprint?.project || 'Setup'} (${project?.sources?.length || 0})`}
+        Setup
       </button>
-      <div class="tabs">
-        <button class={activeLayer === 'overview' ? 'active' : ''} onclick={() => (activeLayer = 'overview')}>Overview</button>
-        <button class={activeLayer === 'unified' ? 'active' : ''} onclick={() => (activeLayer = 'unified')}>Unified</button>
-        <button class={activeLayer === 'app' ? 'active' : ''} onclick={() => (activeLayer = 'app')}>App · Journeys</button>
-        <button class={activeLayer === 'infra' ? 'active' : ''} onclick={() => (activeLayer = 'infra')}>Infra · Servers</button>
-        <button class={activeLayer === 'network' ? 'active' : ''} onclick={() => (activeLayer = 'network')}>Network · Hops</button>
-      </div>
+    </div>
+
+    <div class="tabs nav-segmented">
+      <button class={activeLayer === 'overview' ? 'active' : ''} onclick={() => (activeLayer = 'overview')}>Overview</button>
+      <button class={activeLayer === 'unified' ? 'active' : ''} onclick={() => (activeLayer = 'unified')}>Unified</button>
+      <button class={activeLayer === 'app' ? 'active' : ''} onclick={() => (activeLayer = 'app')}>App</button>
+      <button class={activeLayer === 'infra' ? 'active' : ''} onclick={() => (activeLayer = 'infra')}>Infra</button>
+      <button class={activeLayer === 'network' ? 'active' : ''} onclick={() => (activeLayer = 'network')}>Network</button>
     </div>
 
     <div class="topbar-group">
-      <input
-        type="search"
-        placeholder="Find component..."
-        style="width:165px;"
-        bind:value={searchQuery}
-      />
       {#if blueprint?.score}
-        <span class="pill ok" title="Strictly runtime-validated score">Validated {blueprint.score.overall}%</span>
-        <span class="pill app">App {blueprint.score.app}%</span>
-        <span class="pill infra">Infra {blueprint.score.infra}%</span>
-        <span class="pill network">Net {blueprint.score.network}%</span>
+        <button
+          class="pill ok score-pill-btn"
+          onclick={() => (activeLayer = 'overview')}
+          title={`Validated ${blueprint.score.overall}% · App ${blueprint.score.app}% · Infra ${blueprint.score.infra}% · Net ${blueprint.score.network}% · OTel Agents: ${blueprint.otel_collectors?.length || 0}`}
+        >
+          {blueprint.score.overall}% Live
+        </button>
       {/if}
       {#if readOnly}
         <span class="pill warn" title="Server is running in read-only mode: mutating actions are disabled">Read-only</span>
       {/if}
-      {#if blueprint?.otel_collectors?.length}
-        <span class="pill ok" title={blueprint.otel_collectors.join(', ')}>OTel Agent ({blueprint.otel_collectors.length})</span>
-      {:else if blueprint}
-        <span class="pill warn" title="No OTel Collector detected in attached repos">No OTel Agent</span>
-      {/if}
       <button
         disabled={busy === 'sync' || readOnly}
         onclick={() => (runtimeNs || runtimePromURL ? syncRuntime() : (showProjectModal = true))}
-        title="Read-only kubectl placement + Prometheus/VictoriaMetrics target sync"
+        title="Read-only kubectl placement + VictoriaMetrics / Logs / Traces sync"
       >
-        {busy === 'sync' ? 'Syncing...' : 'Sync Cluster'}
+        {busy === 'sync' ? 'Syncing...' : 'Sync'}
       </button>
-      <button disabled={busy === 'all' || readOnly} onclick={() => triggerVerify('')}>
-        {busy === 'all' ? 'Verifying...' : 'Verify All'}
+      <button disabled={busy === 'all' || readOnly} onclick={() => triggerVerify('')} title="Verify all tracked gaps">
+        {busy === 'all' ? 'Verifying...' : 'Verify'}
       </button>
-      <button onclick={toggleTheme}>{lightTheme ? 'Dark' : 'Light'}</button>
+      <button onclick={toggleTheme} title={lightTheme ? 'Switch to dark theme' : 'Switch to light theme'}>
+        {lightTheme ? '☾' : '☀'}
+      </button>
     </div>
   </header>
 
@@ -1530,6 +1540,12 @@
     >
       <div class="canvas-toolbar">
         <div class="topbar-group">
+          <input
+            type="search"
+            placeholder="Find component..."
+            style="width:155px;"
+            bind:value={searchQuery}
+          />
           {#if (activeLayer === 'app' || activeLayer === 'network' || activeLayer === 'unified') && journeys.length}
             <select bind:value={selectedJourneyId}>
               <option value="">All Journeys</option>
@@ -1685,8 +1701,8 @@
       </div>
 
       <div class="canvas-controls">
-        <button onclick={() => (scale = Math.min(2.0, scale * 1.15))}>+</button>
-        <button onclick={() => (scale = Math.max(0.35, scale * 0.85))}>-</button>
+        <button onclick={() => zoomAt(1.15)} title="Zoom in">+</button>
+        <button onclick={() => zoomAt(0.87)} title="Zoom out">-</button>
         <button onclick={resetView}>Fit Map</button>
         <button
           onclick={restoreLayout}
