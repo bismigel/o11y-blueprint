@@ -378,6 +378,10 @@ func defaultPRCreator(ctx context.Context, wtDir, branch string, gap model.Gap) 
 		return "branch:" + branch, nil
 	}
 	if out, err := runGit(ctx, wtDir, "push", "-u", "origin", branch); err != nil {
+		// Read-only upstream clone or no push permission: preserve the verified local branch instead of failing.
+		if strings.Contains(out, "Permission") || strings.Contains(out, "403") || strings.Contains(out, "denied") {
+			return "branch:" + branch, nil
+		}
 		return "", fmt.Errorf("git push: %w (%s)", err, strings.TrimSpace(out))
 	}
 	cmd := exec.CommandContext(ctx, "gh", "pr", "create", "--draft",

@@ -259,6 +259,20 @@ func (s *Server) handleExportMarkdown(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(b.String()))
 }
 
+func (s *Server) activeRepoPath(ctx context.Context) string {
+	if proj, err := s.Store.ActiveProject(ctx); err == nil && proj != nil {
+		for _, src := range proj.Sources {
+			if src.Role == "app" && src.Path != "" {
+				return src.Path
+			}
+		}
+	}
+	if rp, _ := s.Store.GetMeta(ctx, "repo_path"); rp != "" {
+		return rp
+	}
+	return s.RepoPath
+}
+
 func (s *Server) handleFix(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		GapID string `json:"gap_id"`
@@ -273,7 +287,7 @@ func (s *Server) handleFix(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("[fix] start gap=%s model=%s repo=%s", body.GapID, body.Model, s.RepoPath)
 	res, err := remediate.Run(r.Context(), remediate.Options{
-		RepoPath:  s.RepoPath,
+		RepoPath:  s.activeRepoPath(r.Context()),
 		GapID:     body.GapID,
 		Model:     body.Model,
 		Store:     s.Store,
@@ -327,7 +341,7 @@ func (s *Server) handleFixStream(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[fix-stream] start gap=%s model=%q", body.GapID, body.Model)
 	sendEvent("log", map[string]string{"line": "Starting agent fix for " + body.GapID + "..."})
 	res, err := remediate.Run(r.Context(), remediate.Options{
-		RepoPath:  s.RepoPath,
+		RepoPath:  s.activeRepoPath(r.Context()),
 		GapID:     body.GapID,
 		Model:     body.Model,
 		Store:     s.Store,
