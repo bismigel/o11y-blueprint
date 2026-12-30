@@ -1423,9 +1423,6 @@
       <button disabled={busy === 'all' || readOnly} onclick={() => triggerVerify('')} title="Verify all tracked gaps">
         {busy === 'all' ? 'Verifying...' : 'Verify'}
       </button>
-      <button class={drawerOpen ? 'active' : ''} onclick={() => (drawerOpen = !drawerOpen)} title={drawerOpen ? 'Hide right sidebar' : 'Show right sidebar'}>
-        {drawerOpen ? 'Hide Sidebar' : 'Show Sidebar'}
-      </button>
     </div>
   </header>
 
@@ -1804,6 +1801,14 @@
 
     {#if drawerOpen}
     <aside class="drawer">
+      <button
+        class="drawer-edge-toggle open"
+        onclick={() => (drawerOpen = false)}
+        title="Hide right sidebar"
+        aria-label="Hide right sidebar"
+      >
+        &rsaquo;
+      </button>
       <div class="drawer-tabs">
         <button class={drawerTab === 'chat' ? 'active' : ''} onclick={() => (drawerTab = 'chat')}>
           Chat
@@ -1813,13 +1818,6 @@
         </button>
         <button class={drawerTab === 'gaps' ? 'active' : ''} onclick={() => (drawerTab = 'gaps')}>
           Gaps ({filteredGaps.length})
-        </button>
-        <button
-          style="flex:0 0 auto;padding:4px 9px;"
-          onclick={() => (drawerOpen = false)}
-          title="Hide right sidebar"
-        >
-          &raquo;
         </button>
       </div>
 
@@ -2175,6 +2173,15 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
         {/if}
       </div>
     </aside>
+    {:else}
+    <button
+      class="drawer-edge-toggle closed"
+      onclick={() => (drawerOpen = true)}
+      title="Show right sidebar"
+      aria-label="Show right sidebar"
+    >
+      &lsaquo;
+    </button>
     {/if}
   </div>
   </div>
