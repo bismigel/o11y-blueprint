@@ -528,8 +528,39 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .gap-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
   margin-top: 8px;
+}
+
+.btn-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--brand-border);
+  background: var(--brand-soft);
+  color: var(--brand-text);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.btn-link:hover {
+  filter: brightness(1.08);
+  text-decoration: none;
+}
+.btn-link.ok {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.12);
+  color: var(--ok);
+}
+.btn-link.compact {
+  padding: 3px 8px;
+  font-size: 11px;
 }
 
 pre.code {

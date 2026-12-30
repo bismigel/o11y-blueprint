@@ -769,6 +769,53 @@
     return '';
   }
 
+  function agentActionLink(gap) {
+    if (!gap) return null;
+    const raw = (gap.pr_url || '').trim();
+    if (raw) {
+      if (raw.startsWith('branch:')) {
+        const branch = raw.slice(7);
+        return {
+          kind: 'branch',
+          badge: 'Local Branch Fix',
+          label: 'Branch Fix',
+          branch,
+          diffCmd: `git diff HEAD..${branch}`,
+          mergeCmd: `git merge ${branch}`,
+          url: '',
+        };
+      }
+      if (/\/pulls?\/\d+/i.test(raw)) {
+        const m = raw.match(/\/pulls?\/(\d+)/i);
+        return { kind: 'pr', badge: 'Pull Request', label: m ? `Open PR #${m[1]}` : 'Open PR', url: raw };
+      }
+      if (/\/compare\//i.test(raw)) {
+        return { kind: 'compare', badge: 'Compare Branch', label: 'Compare & Open PR', url: raw };
+      }
+      if (/\/commits?\//i.test(raw)) {
+        return { kind: 'commit', badge: 'Commit', label: 'View Commit', url: raw };
+      }
+      if (/\/issues?\/\d+/i.test(raw)) {
+        const m = raw.match(/\/issues?\/(\d+)/i);
+        return { kind: 'issue', badge: 'Issue', label: m ? `View Issue #${m[1]}` : 'View Issue', url: raw };
+      }
+      if (/^https?:\/\//i.test(raw)) {
+        return { kind: 'link', badge: 'Agent Link', label: 'Open Link', url: raw };
+      }
+    }
+    const handoffText = gap.recommendation?.exact_action || '';
+    const urlMatch = handoffText.match(/https?:\/\/[^\s"'<>`)\]]+/i);
+    if (urlMatch) {
+      return { kind: 'handoff_link', badge: 'Handoff Link', label: 'Open Reference', url: urlMatch[0] };
+    }
+    if (gap.target_url && /^https?:\/\//i.test(gap.target_url)) {
+      return { kind: 'target', badge: 'Target Endpoint', label: 'Open Endpoint', url: gap.target_url };
+    }
+    return null;
+  }
+
+  const selectedGapAction = $derived(agentActionLink(selectedGap));
+
   function nodeClasses(n) {
     const dimJourney = journeySpotlight && (activeLayer === 'unified' || activeLayer === 'app') && !journeySpotlight.has(n.id);
     const dimSearch = searchMatches && !searchMatches.has(n.id);
@@ -2035,15 +2082,31 @@
               <div style="font-weight:700;margin-top:4px;">{selectedGap.title}</div>
               <div style="font-size:11px;color:var(--muted);margin-top:2px;">{selectedGap.id}</div>
 
-              {#if selectedGap.pr_url}
+              {#if selectedGapAction}
                 <div style="margin-top:8px;">
-                  {#if selectedGap.pr_url.startsWith('branch:')}
-                    <span class="pill ok">Local Branch Fix Ready</span>
-                    <pre class="code" style="margin-top:5px;">git diff HEAD..{selectedGap.pr_url.slice(7)}
-git merge {selectedGap.pr_url.slice(7)}</pre>
-                  {:else}
-                    <span class="pill ok">Pull Request:</span>
-                    <a href={selectedGap.pr_url} target="_blank" rel="noreferrer" style="color:var(--app);margin-left:4px;word-break:break-all;">{selectedGap.pr_url}</a>
+                  {#if selectedGapAction.kind === 'branch'}
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                      <span class="pill ok">{selectedGapAction.badge}</span>
+                      <div style="display:flex;gap:4px;">
+                        <button style="padding:2px 7px;font-size:11px;" onclick={() => copyText(selectedGapAction.diffCmd, 'Diff command')}>Copy Diff</button>
+                        <button style="padding:2px 7px;font-size:11px;" onclick={() => copyText(selectedGapAction.mergeCmd, 'Merge command')}>Copy Merge</button>
+                      </div>
+                    </div>
+                    <div style="font-size:11px;color:var(--muted);margin-top:4px;font-family:var(--mono);word-break:break-all;">
+                      {selectedGapAction.branch}
+                    </div>
+                  {:else if selectedGapAction.url}
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      <a
+                        class="btn-link compact {selectedGapAction.kind === 'pr' || selectedGapAction.kind === 'compare' ? 'ok' : ''}"
+                        href={selectedGapAction.url}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        {selectedGapAction.label} &#8599;
+                      </a>
+                      <button style="padding:2px 7px;font-size:11px;" onclick={() => copyText(selectedGapAction.url, 'Link')}>Copy URL</button>
+                    </div>
                   {/if}
                 </div>
               {/if}
@@ -2182,6 +2245,25 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
                 <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => openFixModal(g)}>
                   {busy === 'fix:' + g.id ? 'Running pi...' : 'Try Agent Fix'}
                 </button>
+                {#if agentActionLink(g)?.url}
+                  <a
+                    class="btn-link compact {agentActionLink(g).kind === 'pr' || agentActionLink(g).kind === 'compare' ? 'ok' : ''}"
+                    href={agentActionLink(g).url}
+                    target="_blank"
+                    rel="noreferrer"
+                    title={agentActionLink(g).url}
+                  >
+                    {agentActionLink(g).label} &#8599;
+                  </a>
+                {:else if agentActionLink(g)?.kind === 'branch'}
+                  <button
+                    class="btn-link compact ok"
+                    onclick={() => { selectedGapId = g.id; showGapDetailModal = true; }}
+                    title={agentActionLink(g).branch}
+                  >
+                    Branch Fix
+                  </button>
+                {/if}
               </div>
             </div>
           {/each}
@@ -2225,7 +2307,17 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
             {#if selectedGap.updated_at} · Updated: {selectedGap.updated_at}{/if}
           </div>
         </div>
-        <div style="display:flex;gap:6px;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          {#if selectedGapAction?.url}
+            <a
+              class="btn-link {selectedGapAction.kind === 'pr' || selectedGapAction.kind === 'compare' ? 'ok' : ''}"
+              href={selectedGapAction.url}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {selectedGapAction.label} &#8599;
+            </a>
+          {/if}
           <button disabled={busy === selectedGap.id || readOnly} onclick={() => triggerVerify(selectedGap.id)}>
             {busy === selectedGap.id ? 'Checking...' : 'Verify Live'}
           </button>
@@ -2247,19 +2339,42 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
         </p>
       </div>
 
-      {#if selectedGap.pr_url}
-        <div class="card" style="border-color:var(--ok);">
-          <strong style="font-size:12px;">Pull Request / Branch Fix</strong>
-          {#if selectedGap.pr_url.startsWith('branch:')}
-            <div style="font-size:12px;color:var(--muted);margin-top:6px;">
-              Committed on local branch <code>{selectedGap.pr_url.slice(7)}</code>:
+      {#if selectedGapAction}
+        <div class="card" style="border-color:{selectedGapAction.kind === 'pr' || selectedGapAction.kind === 'compare' || selectedGapAction.kind === 'branch' ? 'var(--ok)' : 'var(--brand-border)'};">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:6px;">
+              <strong style="font-size:12px;">Agent Action</strong>
+              <span class="pill {selectedGapAction.kind === 'pr' || selectedGapAction.kind === 'compare' || selectedGapAction.kind === 'branch' ? 'ok' : ''}">{selectedGapAction.badge}</span>
             </div>
-            <pre class="code" style="margin-top:6px;">git diff HEAD..{selectedGap.pr_url.slice(7)}
-git merge {selectedGap.pr_url.slice(7)}</pre>
-          {:else}
+            {#if selectedGapAction.kind === 'branch'}
+              <div style="display:flex;gap:6px;">
+                <button onclick={() => copyText(selectedGapAction.diffCmd, 'Diff command')}>Copy Diff</button>
+                <button onclick={() => copyText(selectedGapAction.mergeCmd, 'Merge command')}>Copy Merge</button>
+              </div>
+            {:else if selectedGapAction.url}
+              <div style="display:flex;gap:6px;align-items:center;">
+                <a
+                  class="btn-link compact {selectedGapAction.kind === 'pr' || selectedGapAction.kind === 'compare' ? 'ok' : ''}"
+                  href={selectedGapAction.url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {selectedGapAction.label} &#8599;
+                </a>
+                <button onclick={() => copyText(selectedGapAction.url, 'Link')}>Copy URL</button>
+              </div>
+            {/if}
+          </div>
+          {#if selectedGapAction.kind === 'branch'}
+            <div style="font-size:12px;color:var(--muted);margin-top:6px;">
+              Committed on local branch <code>{selectedGapAction.branch}</code>:
+            </div>
+            <pre class="code" style="margin-top:6px;">{selectedGapAction.diffCmd}
+{selectedGapAction.mergeCmd}</pre>
+          {:else if selectedGapAction.url}
             <div style="margin-top:6px;">
-              <a href={selectedGap.pr_url} target="_blank" rel="noreferrer" style="color:var(--app);font-size:13px;word-break:break-all;">
-                {selectedGap.pr_url} &rarr;
+              <a href={selectedGapAction.url} target="_blank" rel="noreferrer" style="color:var(--app);font-size:12px;font-family:var(--mono);word-break:break-all;">
+                {selectedGapAction.url}
               </a>
             </div>
           {/if}
@@ -2268,8 +2383,11 @@ git merge {selectedGap.pr_url.slice(7)}</pre>
 
       {#if selectedGap.status === 'needs_human' && selectedGap.recommendation}
         <div class="card" style="border-color:var(--warn);">
-          <div style="display:flex;gap:8px;align-items:center;">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap;">
             <span class="pill warn">Human Handoff &rarr; {selectedGap.recommendation.target_team}</span>
+            <button onclick={() => copyText(`[${selectedGap.recommendation.target_team}] ${selectedGap.title}\nImpact: ${selectedGap.recommendation.impact}\nAction:\n${selectedGap.recommendation.exact_action}`, 'Human handoff')}>
+              Copy Handoff
+            </button>
           </div>
           <p style="margin:8px 0 6px;font-size:12px;"><strong>Impact:</strong> {selectedGap.recommendation.impact}</p>
           <pre class="code">{selectedGap.recommendation.exact_action}</pre>
