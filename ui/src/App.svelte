@@ -13,6 +13,7 @@
   let wizStack = $state('VictoriaMetrics + Grafana');
   let wizSources = $state([{ role: 'app', path: '' }]);
   let wizNotes = $state('');
+  let wizAIDump = $state('');
   let wizMCPs = $state([]);
   let wizK8sNs = $state('');
   let wizPromURL = $state('');
@@ -290,6 +291,7 @@
     wizStack = 'VictoriaMetrics + Grafana';
     wizSources = [{ role: 'app', path: '' }];
     wizNotes = '';
+    wizAIDump = '';
     wizMCPs = [];
     wizK8sNs = '';
     wizPromURL = '';
@@ -307,6 +309,38 @@
   function toggleWizMCP(name) {
     if (wizMCPs.includes(name)) wizMCPs = wizMCPs.filter((x) => x !== name);
     else wizMCPs = [...wizMCPs, name];
+  }
+
+  async function startProjectWithAI() {
+    if (readOnly) { notify('Read-only mode enabled'); return; }
+    const name = wizName.trim() || 'new-project';
+    busy = 'wizard';
+    try {
+      const res = await fetch('/api/projects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, context_notes: '' }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      await load();
+      showWizardModal = false;
+      drawerOpen = true;
+      drawerTab = 'chat';
+      const starter = wizAIDump.trim()
+        ? `Set up this new project ("${name}") from my description below. Attach any repos/URLs with add_source, set_target_stack, set_runtime_config, append_notes, run trigger_probe, and map any missing nodes/edges/journeys:\n\n${wizAIDump.trim()}`
+        : `Help me set up this new project ("${name}"). Ask me for my repo paths/URLs, target observability stack (Datadog/Grafana/Prometheus/VictoriaMetrics), and architecture notes, then autofill the project sources, context, and diagram.`;
+      chatInput = starter;
+      if (wizAIDump.trim()) {
+        await sendChat();
+      } else {
+        notify(`Project "${name}" created — describe your stack in AI Architect chat`);
+      }
+    } catch (e) {
+      notify('AI onboarding failed: ' + e.message);
+    } finally {
+      busy = '';
+    }
   }
 
   async function submitWizard() {
@@ -2938,6 +2972,29 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
       </div>
 
       {#if wizardStep === 1}
+        {#if integStatus && integStatus.active_agent !== 'none'}
+          <div class="card" style="border-color:var(--brand-border);background:var(--brand-soft);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:12.5px;color:var(--brand-text);">Autofill with AI Architect ({integStatus.active_agent} detected)</strong>
+              <span class="pill ok">Fastest</span>
+            </div>
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px;">
+              Skip the manual forms — paste repo paths/URLs, cluster notes, or your target stack in plain English and let the AI Architect attach sources, run discovery, and build the diagram for you.
+            </div>
+            <textarea
+              rows="3"
+              style="margin-top:8px;"
+              placeholder="Optional: paste your repo URLs/paths, stack (e.g. VictoriaMetrics + Grafana or Datadog), and architecture notes..."
+              bind:value={wizAIDump}
+            ></textarea>
+            <div style="display:flex;justify-content:flex-end;margin-top:8px;">
+              <button class="active" disabled={busy === 'wizard' || !wizName.trim()} onclick={startProjectWithAI}>
+                {busy === 'wizard' ? 'Starting AI Architect...' : wizAIDump.trim() ? 'Create & Autofill with AI →' : 'Create & Chat with AI Architect →'}
+              </button>
+            </div>
+          </div>
+        {/if}
+
         <div class="card">
           <strong style="font-size:12px;">Project Name</strong>
           <input style="width:100%;margin-top:6px;" placeholder="e.g. checkout-platform" bind:value={wizName} />

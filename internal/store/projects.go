@@ -274,8 +274,26 @@ func (s *Store) DeleteNode(ctx context.Context, nodeID string) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, nodeID); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM edges WHERE from_id = ? OR to_id = ?`, nodeID, nodeID)
-	return err
+	// Remove any edges referencing the deleted node.
+	rows, err := s.db.QueryContext(ctx, `SELECT id, edge_json FROM edges`)
+	if err != nil {
+		return err
+	}
+	var dropIDs []string
+	for rows.Next() {
+		var id, raw string
+		if rows.Scan(&id, &raw) == nil {
+			var e model.Edge
+			if json.Unmarshal([]byte(raw), &e) == nil && (e.From == nodeID || e.To == nodeID) {
+				dropIDs = append(dropIDs, id)
+			}
+		}
+	}
+	_ = rows.Close()
+	for _, id := range dropIDs {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM edges WHERE id = ?`, id)
+	}
+	return nil
 }
 
 func (s *Store) UpsertEdge(ctx context.Context, e model.Edge) error {
@@ -293,8 +311,8 @@ func (s *Store) UpsertEdge(ctx context.Context, e model.Edge) error {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO edges(id, layer, from_id, to_id, edge_json) VALUES(?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET layer=excluded.layer, from_id=excluded.from_id, to_id=excluded.to_id, edge_json=excluded.edge_json`,
-		e.ID, e.Layer, e.From, e.To, string(b),
+		`INSERT INTO edges(id, layer, edge_json) VALUES(?, ?, ?) ON CONFLICT(id) DO UPDATE SET layer=excluded.layer, edge_json=excluded.edge_json`,
+		e.ID, e.Layer, string(b),
 	)
 	return err
 }
