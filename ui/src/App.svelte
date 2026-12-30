@@ -2,153 +2,638 @@
   import { onMount } from 'svelte';
 
   let blueprint = $state(null);
-  let snapshots = $state([]);
-  let overrides = $state({ version: '1.0', journeys: [], nodes: {}, edges: {}, dismissed_gaps: {} });
-  let isServer = $state(false);
-  let mode = $state('strict');
-  let activeLayer = $state('unified');
-  let selectedNodeId = $state(null);
-  let simulatedFailId = $state(null);
-  let hoveredTask = $state(null);
-  let openPhases = $state({ 1: true, 2: false, 3: false });
-  let toast = $state('');
-  let sseLogs = $state([]);
-  let sseOpen = $state(false);
-  let receiptModal = $state(null);
-  let verifyTarget = $state('');
-  let verifyMethod = $state('http-probe');
+  let project = $state(null);
+  let projects = $state([]);
+  let chatMessages = $state([]);
+  let showProjectModal = $state(false);
+  let newProjName = $state('');
+  let newSourceRole = $state('gitops');
+  let newSourcePath = $state('');
+  let notesDraft = $state('');
+  let chatInput = $state('');
+  let chatLiveLines = $state([]);
+  let chatElapsed = $state(0);
+  let chatScrollEl = $state(null);
+  let availableModels = $state([]);
+  let defaultModel = $state('');
+  let selectedModel = $state('');
+  let lightTheme = $state(false);
+  let canvasWrapEl = $state(null);
 
-  // Pan & zoom state
-  let panX = $state(24);
-  let panY = $state(24);
-  let scale = $state(0.92);
+  function displayLabel(n) {
+    if (!n) return '';
+    if (!plainLabels) return n.id;
+    let s = (n.label || n.service || n.id)
+      .replace(/^(Deployment|StatefulSet|DaemonSet|CronJob|Job|Service|Ingress|Compose|NetworkPolicy)\s+/i, '')
+      .replace(/^infra-(?:http|postgres|redis|host|node|deployment|statefulset)-/i, '')
+      .replace(/^net-(?:ingress|service)-/i, '');
+    if (n.runtime_type === 'host') return n.label;
+    return s
+      .split(/[-_]+/)
+      .filter(Boolean)
+      .map((w) => (/^(api|db|pg|k8s|ai|cv|ui|tls|dns|http|llm)$/i.test(w) ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1)))
+      .join(' ');
+  }
+
+  function stepDisplay(id) {
+    const n = (blueprint?.nodes || []).find((x) => x.id === id);
+    return n ? displayLabel(n) : id;
+  }
+
+  function toggleTheme() {
+    lightTheme = !lightTheme;
+    document.documentElement.classList.toggle('light', lightTheme);
+  }
+  let activeLayer = $state('unified'); // unified | app | infra | network
+  let netSubMode = $state('journey'); // journey | host_flows
+  let showPolicies = $state(false);
+  let showCompose = $state(false);
+  let plainLabels = $state(true);
+  let diagramLocked = $state(false);
+  let selectedJourneyId = $state('');
+  let searchQuery = $state('');
+  let drawerTab = $state('chat'); // chat | inspector | gaps
+  let selectedNodeId = $state(null);
+  let selectedEdgeId = $state(null);
+  let selectedGapId = $state(null);
+  let hoveredGapTarget = $state(null);
+  let filterLayer = $state('');
+  let filterStatus = $state('');
+  let filterPillar = $state('');
+  let quickWinsOnly = $state(false);
+  let busy = $state('');
+  let fixElapsed = $state(0);
+  let fixStatusBanner = $state('');
+  let fixLiveLines = $state([]);
+  let lastFixResult = $state(null);
+  let toast = $state('');
+  let runtimeNs = $state('');
+  let runtimePromURL = $state('');
+  let runtimeLogsURL = $state('');
+  let runtimeTracesURL = $state('');
+  let runtimeSyncMsg = $state('');
+  let showTelemetryFlow = $state(false);
+  let blastNodeId = $state('');
+
+  // Pan & zoom + local drag offsets
+  let panX = $state(28);
+  let panY = $state(62);
+  let scale = $state(0.9);
   let panning = $state(false);
   let panStart = { x: 0, y: 0, px: 0, py: 0 };
+  let dragOffsets = $state({});
   let draggingNode = $state(null);
-  let dragStart = { x: 0, y: 0, nx: 0, ny: 0 };
+  let dragStart = { x: 0, y: 0, ox: 0, oy: 0 };
 
   function notify(msg) {
     toast = msg;
-    setTimeout(() => { if (toast === msg) toast = ''; }, 3500);
+    setTimeout(() => { if (toast === msg) toast = ''; }, 4000);
   }
 
-  async function loadData() {
-    if (typeof window !== 'undefined' && window.__BLUEPRINT_DATA__) {
-      const d = window.__BLUEPRINT_DATA__;
-      blueprint = d.blueprint;
-      overrides = d.overrides || overrides;
-      snapshots = d.snapshots || [];
-      isServer = false;
-      mode = d.blueprint?.mode || 'strict';
-      return;
-    }
+  async function load() {
     try {
       const res = await fetch('/api/blueprint');
       if (!res.ok) throw new Error('HTTP ' + res.status);
-      const d = await res.json();
-      blueprint = d.blueprint;
-      snapshots = d.snapshots || [];
-      isServer = true;
-      mode = d.mode || d.blueprint?.mode || 'strict';
+      const data = await res.json();
+      blueprint = data.blueprint;
+      project = data.project || null;
+      projects = data.projects || [];
+      chatMessages = data.messages || [];
+      if (project) notesDraft = project.context_notes || '';
+      if (blueprint?.journeys?.length && !selectedJourneyId) {
+        selectedJourneyId = blueprint.journeys[0].id;
+      }
+      if (!blueprint?.journeys?.length) {
+        netSubMode = 'host_flows';
+      }
     } catch (e) {
       notify('Failed to load blueprint: ' + e.message);
     }
   }
 
-  onMount(() => {
-    loadData();
-    if (typeof window !== 'undefined' && !window.__BLUEPRINT_DATA__) {
-      const es = new EventSource('/api/events');
-      const push = (label, ev) => {
-        try {
-          const d = JSON.parse(ev.data);
-          sseLogs = [...sseLogs.slice(-150), `[${d.timestamp || ''}] (${d.worker || label}) ${d.message || ev.data}`];
-          if (label === 'dispatch_log' || label === 'dispatch_done') sseOpen = true;
-          if (label === 'verify_done' || label === 'dispatch_done') loadData();
-        } catch {
-          sseLogs = [...sseLogs.slice(-150), `[${label}] ${ev.data}`];
-        }
-      };
-      es.addEventListener('ready', (e) => push('ready', e));
-      es.addEventListener('probe_start', (e) => push('probe_start', e));
-      es.addEventListener('probe_done', (e) => push('probe_done', e));
-      es.addEventListener('dispatch_log', (e) => push('dispatch_log', e));
-      es.addEventListener('dispatch_done', (e) => push('dispatch_done', e));
-      es.addEventListener('verify_done', (e) => push('verify_done', e));
-      return () => es.close();
+  async function loadModels() {
+    try {
+      const res = await fetch('/api/models');
+      if (!res.ok) return;
+      const d = await res.json();
+      availableModels = d.models || [];
+      defaultModel = d.default_model || '';
+      selectedModel = d.selected_model || '';
+    } catch {}
+  }
+
+  async function saveSelectedModel(val) {
+    selectedModel = val;
+    try {
+      await fetch('/api/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: val }),
+      });
+      notify('Model set to ' + (val || `pi default (${defaultModel || 'auto'})`));
+    } catch (e) {
+      notify('Failed to save model: ' + e.message);
     }
+  }
+
+  async function clearChat() {
+    try {
+      const q = project?.id ? '?project_id=' + encodeURIComponent(project.id) : '';
+      const res = await fetch('/api/chat' + q, { method: 'DELETE' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      chatMessages = [];
+      chatLiveLines = [];
+      notify('Chat history cleared (project context notes preserved)');
+    } catch (e) {
+      notify('Clear chat failed: ' + e.message);
+    }
+  }
+
+  async function loadRuntimeConfig() {
+    try {
+      const res = await fetch('/api/runtime/config');
+      if (!res.ok) return;
+      const d = await res.json();
+      if (d.k8s_namespace) runtimeNs = d.k8s_namespace;
+      if (d.prom_url) runtimePromURL = d.prom_url;
+      if (d.logs_url) runtimeLogsURL = d.logs_url;
+      if (d.traces_url) runtimeTracesURL = d.traces_url;
+    } catch {}
+  }
+
+  async function syncRuntime() {
+    busy = 'sync';
+    runtimeSyncMsg = 'Syncing read-only K8s placement & VictoriaMetrics / Logs / Traces...';
+    try {
+      const res = await fetch('/api/runtime/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          project_id: project?.id || '',
+          k8s_namespace: runtimeNs.trim(),
+          prom_url: runtimePromURL.trim(),
+          logs_url: runtimeLogsURL.trim(),
+          traces_url: runtimeTracesURL.trim(),
+        }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || 'sync failed');
+      blueprint = d.blueprint;
+      if (d.project) project = d.project;
+      const v = d.verify || {};
+      const msg = `${d.sync?.notes || 'Synced'} · Verified ${v.checked || 0}, resolved ${v.resolved?.length || 0} (Score ${d.score?.overall ?? 0}%)`;
+      runtimeSyncMsg = msg;
+      notify(msg);
+      setTimeout(() => resetView(), 40);
+    } catch (e) {
+      runtimeSyncMsg = 'Sync failed: ' + e.message;
+      notify('Runtime sync failed: ' + e.message);
+    } finally {
+      busy = '';
+    }
+  }
+
+  onMount(() => { load(); loadModels(); loadRuntimeConfig(); });
+
+  const hasK8s = $derived(
+    (blueprint?.nodes || []).some((n) => n.layer === 'infra' && n.platform === 'kubernetes')
+  );
+  const policyCount = $derived(
+    (blueprint?.nodes || []).filter((n) => n.kind === 'networkpolicy').length
+  );
+  const composeCount = $derived(
+    (blueprint?.nodes || []).filter((n) => n.platform === 'compose').length
+  );
+  const allNodes = $derived(
+    (blueprint?.nodes || []).filter((n) => {
+      if (!showPolicies && n.kind === 'networkpolicy') return false;
+      if (!showCompose && hasK8s && n.platform === 'compose') return false;
+      return true;
+    })
+  );
+  const allEdges = $derived(blueprint?.edges || []);
+  const allGaps = $derived(blueprint?.gaps || []);
+  const journeys = $derived(blueprint?.journeys || []);
+
+  const activeJourney = $derived(
+    journeys.find((j) => j.id === selectedJourneyId) || null
+  );
+
+  // Gaps grouped by target_id
+  const gapsByTarget = $derived.by(() => {
+    const m = new Map();
+    for (const g of allGaps) {
+      const arr = m.get(g.target_id) || [];
+      arr.push(g);
+      m.set(g.target_id, arr);
+    }
+    return m;
   });
 
-  const allNodes = $derived.by(() => {
-    if (!blueprint?.layers) return [];
+  // Compute guaranteed non-overlapping dynamic band layout per view mode
+  const layoutData = $derived.by(() => {
+    const pos = new Map();
+    const bands = [];
+    const W = 224, H = 92, GX = 48, GY = 42, PAD_X = 48, PAD_TOP = 42, PAD_BOT = 24, BAND_GAP = 36;
+
+    const placeBand = (title, list, startY, cols) => {
+      if (!list.length) return startY;
+      const rows = Math.max(1, Math.ceil(list.length / cols));
+      const bandW = Math.max(760, PAD_X * 2 + Math.min(list.length, cols) * W + Math.max(0, Math.min(list.length, cols) - 1) * GX);
+      const bandH = PAD_TOP + rows * H + Math.max(0, rows - 1) * GY + PAD_BOT;
+      bands.push({ title, top: startY, height: bandH, width: bandW });
+      list.forEach((n, i) => {
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        pos.set(n.id, {
+          x: 24 + PAD_X + col * (W + GX),
+          y: startY + PAD_TOP + row * (H + GY),
+          w: W,
+          h: H,
+        });
+      });
+      return startY + bandH + BAND_GAP;
+    };
+
+    let y = 32;
+    if (activeLayer === 'unified') {
+      y = placeBand('App Layer · Services & User Journeys', allNodes.filter((n) => n.layer === 'app'), y, 5);
+      y = placeBand('Network Layer · Ingress, Services & Hops', allNodes.filter((n) => n.layer === 'network'), y, 5);
+      y = placeBand('Infra Layer · Workloads, Pods & Servers', allNodes.filter((n) => n.layer === 'infra'), y, 5);
+    } else if (activeLayer === 'app') {
+      if (activeJourney) {
+        // Show the exact ordered steps of the selected User Journey left-to-right.
+        const stepNodes = activeJourney.steps
+          .map((id) => (blueprint?.nodes || []).find((n) => n.id === id))
+          .filter(Boolean);
+        placeBand(`Journey · ${activeJourney.name}`, stepNodes, y, 4);
+      } else {
+        const list = allNodes.filter((n) => n.layer === 'app' || (n.layer === 'infra' && n.runtime_type === 'external'));
+        placeBand('All App Services & External Dependencies', list, y, 4);
+      }
+    } else if (activeLayer === 'infra') {
+      const apps = allNodes.filter((n) => n.layer === 'app');
+      const workloads = allNodes.filter((n) => n.layer === 'infra' && n.runtime_type !== 'host' && n.runtime_type !== 'external' && n.runtime_type !== 'collector');
+      const hosts = allNodes.filter((n) => n.layer === 'infra' && n.runtime_type === 'host');
+      const collectors = allNodes.filter((n) => n.layer === 'infra' && n.runtime_type === 'collector');
+      y = placeBand('Applications', apps, y, 5);
+      y = placeBand('Workloads & Pods', workloads, y, 5);
+      y = placeBand('Servers & Physical Hosts', hosts, y, 5);
+      placeBand('Observability Collectors & Agents (OTel / Metrics)', collectors, y, 5);
+    } else if (activeLayer === 'network') {
+      if (netSubMode === 'journey' && activeJourney) {
+        const chainIds = [];
+        for (const id of activeJourney.steps || []) {
+          if (!chainIds.includes(id)) chainIds.push(id);
+        }
+        for (const h of activeJourney.hops || []) {
+          if (!chainIds.includes(h.from)) chainIds.push(h.from);
+          for (const nh of h.network_hops || []) if (!chainIds.includes(nh)) chainIds.push(nh);
+          if (!chainIds.includes(h.to)) chainIds.push(h.to);
+        }
+        const chainNodes = chainIds.map((id) => (blueprint?.nodes || []).find((n) => n.id === id)).filter(Boolean);
+        placeBand(`Network Hops · ${activeJourney.name}`, chainNodes, y, 4);
+      } else {
+        y = placeBand('Network Ingress & Services', allNodes.filter((n) => n.layer === 'network'), y, 5);
+        placeBand('Backing Hosts & Workloads', allNodes.filter((n) => n.layer === 'infra' && (n.runtime_type === 'host' || n.runtime_type === 'workload')), y, 5);
+      }
+    }
+
+    for (const [id, p] of pos.entries()) {
+      const off = dragOffsets[id];
+      if (off) pos.set(id, { ...p, x: p.x + off.dx, y: p.y + off.dy });
+    }
+    return { pos, bands };
+  });
+
+  const layout = $derived(layoutData.pos);
+  const layoutBands = $derived(layoutData.bands);
+
+  function edgePath(e) {
+    const a = layout.get(e.from);
+    const b = layout.get(e.to);
+    if (!a || !b) return '';
+    const ax = a.x + a.w / 2, ay = a.y + a.h / 2;
+    const bx = b.x + b.w / 2, by = b.y + b.h / 2;
+    const dx = bx - ax, dy = by - ay;
+    // Vertical curve across bands vs horizontal curve within the same row.
+    if (Math.abs(dy) > Math.abs(dx) * 0.6) {
+      const sy = dy > 0 ? a.y + a.h : a.y;
+      const ty = dy > 0 ? b.y : b.y + b.h;
+      const midY = (sy + ty) / 2;
+      return `M ${ax} ${sy} C ${ax} ${midY}, ${bx} ${midY}, ${bx} ${ty}`;
+    }
+    const sx = dx >= 0 ? a.x + a.w : a.x;
+    const tx = dx >= 0 ? b.x : b.x + b.w;
+    const midX = (sx + tx) / 2;
+    return `M ${sx} ${ay} C ${midX} ${ay}, ${midX} ${by}, ${tx} ${by}`;
+  }
+
+  const visibleNodes = $derived(
+    (blueprint?.nodes || []).filter((n) => layout.has(n.id))
+  );
+
+  const journeyEdgePairs = $derived.by(() => {
+    const s = new Set();
+    if (!activeJourney) return s;
+    const steps = activeJourney.steps || [];
+    for (let i = 0; i < steps.length - 1; i++) s.add(steps[i] + '->' + steps[i + 1]);
+    for (const h of activeJourney.hops || []) s.add(h.from + '->' + h.to);
+    return s;
+  });
+
+  const visibleEdges = $derived.by(() => {
     const out = [];
-    for (const lname of ['app', 'network', 'infra']) {
-      for (const n of blueprint.layers[lname]?.nodes || []) {
-        out.push({ ...n, layer: n.layer || lname });
+    const seen = new Set();
+    for (const e of allEdges) {
+      if (layout.has(e.from) && layout.has(e.to)) {
+        seen.add(e.from + '->' + e.to);
+        out.push(e);
+      }
+    }
+    // Always render explicit step-by-step journey arrows when a journey is selected.
+    if (activeJourney && activeLayer !== 'infra') {
+      const steps = activeJourney.steps || [];
+      for (let i = 0; i < steps.length - 1; i++) {
+        const key = steps[i] + '->' + steps[i + 1];
+        if (layout.has(steps[i]) && layout.has(steps[i + 1]) && !seen.has(key)) {
+          seen.add(key);
+          out.push({
+            id: `journey-step-${i}-${steps[i]}-${steps[i + 1]}`,
+            layer: 'app',
+            from: steps[i],
+            to: steps[i + 1],
+            protocol: 'journey',
+            relation: 'journey_hop',
+          });
+        }
+      }
+    }
+    // Optional OTel Telemetry Flow overlay: wired workloads/apps -> otel-collector -> trace/log backends.
+    if (showTelemetryFlow && meltStackNodes.length) {
+      const otel = meltStackNodes.find((c) => /otel-collector/i.test(c.id)) || meltStackNodes[0];
+      if (otel && layout.has(otel.id)) {
+        for (const n of visibleNodes) {
+          if (n.runtime_type === 'collector' || n.runtime_type === 'host' || n.layer === 'network') continue;
+          const m = nodeMelt(n);
+          if (m.T.state === 'verified' || m.T.state === 'configured' || m.L.state === 'verified') {
+            out.push({
+              id: `otel-flow-${n.id}-${otel.id}`,
+              layer: 'infra',
+              from: n.id,
+              to: otel.id,
+              protocol: 'otlp',
+              relation: 'telemetry_flow',
+            });
+          }
+        }
+        for (const backend of meltStackNodes) {
+          if (backend.id !== otel.id && layout.has(backend.id)) {
+            out.push({
+              id: `otel-flow-${otel.id}-${backend.id}`,
+              layer: 'infra',
+              from: otel.id,
+              to: backend.id,
+              protocol: 'otlp',
+              relation: 'telemetry_flow',
+            });
+          }
+        }
       }
     }
     return out;
   });
 
-  const visibleNodes = $derived.by(() => {
-    if (activeLayer === 'unified') return allNodes;
-    return allNodes.filter((n) => n.layer === activeLayer);
-  });
-
-  const nodeById = $derived.by(() => {
-    const m = new Map();
-    for (const n of allNodes) m.set(n.id, n);
-    return m;
-  });
-
-  const visibleEdges = $derived.by(() => {
-    if (!blueprint?.graph?.arcs) return [];
-    const vis = new Set(visibleNodes.map((n) => n.id));
-    return blueprint.graph.arcs.filter((a) => vis.has(a.from) && vis.has(a.to));
-  });
-
-  const selectedNode = $derived(selectedNodeId ? nodeById.get(selectedNodeId) : null);
-
-  const impactedSet = $derived.by(() => {
-    if (!simulatedFailId || !blueprint?.graph_metrics?.nodes) return new Set();
-    const m = blueprint.graph_metrics.nodes[simulatedFailId];
-    const s = new Set([simulatedFailId]);
-    for (const u of m?.upstream_nodes || []) s.add(u);
-    return s;
-  });
-
-  const blindArcSet = $derived.by(() => {
-    const s = new Set();
-    if (!simulatedFailId || !blueprint?.graph_metrics?.blind_paths) return s;
-    for (const bp of blueprint.graph_metrics.blind_paths) {
-      if (!bp.nodes.includes(simulatedFailId)) continue;
-      for (let i = 0; i < bp.nodes.length - 1; i++) {
-        s.add(bp.nodes[i] + '->' + bp.nodes[i + 1]);
+  const blastRadiusSet = $derived.by(() => {
+    if (!blastNodeId) return null;
+    const affected = new Set([blastNodeId]);
+    const queue = [blastNodeId];
+    while (queue.length) {
+      const cur = queue.shift();
+      for (const e of allEdges) {
+        if (e.to === cur && !affected.has(e.from)) {
+          affected.add(e.from);
+          queue.push(e.from);
+        }
       }
+    }
+    return affected;
+  });
+
+  const blastJourneys = $derived.by(() => {
+    if (!blastRadiusSet) return [];
+    return journeys.filter((j) => (j.steps || []).some((s) => blastRadiusSet.has(s)));
+  });
+
+  const journeySpotlight = $derived.by(() => {
+    if (!activeJourney || activeLayer === 'infra') return null;
+    const s = new Set(activeJourney.steps || []);
+    for (const h of activeJourney.hops || []) {
+      s.add(h.from);
+      s.add(h.to);
+      for (const nh of h.network_hops || []) s.add(nh);
     }
     return s;
   });
 
-  const workItemMap = $derived.by(() => {
-    const m = new Map();
-    for (const wi of blueprint?.work_items || []) m.set(wi.gap_key, wi);
-    return m;
+  const searchMatches = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return null;
+    return new Set(
+      visibleNodes
+        .filter((n) => n.label.toLowerCase().includes(q) || n.id.toLowerCase().includes(q) || (n.kind || '').toLowerCase().includes(q))
+        .map((n) => n.id)
+    );
   });
 
-  const verifiedScore = $derived(blueprint?.scores?.verified_score ?? blueprint?.scores?.overall ?? 0);
-  const configuredScore = $derived(blueprint?.scores?.configured_score ?? verifiedScore);
-  const previewScore = $derived(
-    hoveredTask ? Math.min(100, verifiedScore + (hoveredTask.points_gain || 0)) : null
+  function gapMeltPillar(g) {
+    const r = g?.rule_id || '';
+    if (r === 'red_metrics' || r === 'infra_metrics' || r === 'latency_metrics' || r === 'reachability_metrics' || r === 'error_metrics') return 'M';
+    if (r === 'log_correlation') return 'L';
+    if (r === 'trace_propagation' || r === 'otel_wiring') return 'T';
+    return 'E';
+  }
+
+  function pillarName(p) {
+    if (p === 'M') return 'Metrics';
+    if (p === 'E') return 'Events / Probes';
+    if (p === 'L') return 'Logs';
+    if (p === 'T') return 'Traces / OTel';
+    return p;
+  }
+
+  function nodeMelt(n) {
+    const obs = n?.obs || {};
+    const ev = obs.evidence || {};
+    const gaps = gapsByTarget.get(n?.id) || [];
+    const byPillar = (p) => gaps.filter((g) => gapMeltPillar(g) === p);
+
+    const resolveState = (p, configuredBool, fallbackDetail) => {
+      const pg = byPillar(p);
+      const resolved = pg.find((g) => g.status === 'resolved');
+      if (resolved) {
+        return {
+          state: 'verified',
+          detail: resolved.verification_receipt?.evidence_output || resolved.title,
+        };
+      }
+      const impl = pg.find((g) => g.status === 'implemented');
+      if (impl || configuredBool) {
+        return {
+          state: 'configured',
+          detail: fallbackDetail || impl?.evidence_file || impl?.title || 'Configured in code/IaC',
+        };
+      }
+      if (pg.length > 0) {
+        return { state: 'missing', detail: pg.map((g) => g.title).join('; ') };
+      }
+      return { state: 'na', detail: 'Not required for this component' };
+    };
+
+    const mCfg = obs.red_metrics || obs.infra_metrics || obs.latency_metrics || obs.error_metrics || obs.scrape_target;
+    const eCfg = obs.readiness_probe || obs.liveness_probe || obs.resource_limits || obs.tls_visibility || obs.dns_visibility || Boolean(n?.host_placement);
+    const lCfg = obs.log_correlation;
+    const tCfg = obs.trace_enabled || obs.otel_wired;
+
+    return {
+      M: resolveState('M', mCfg, ev.red_metrics || ev.infra_metrics || ev.latency_metrics || (mCfg ? 'Metrics instrumentation present' : '')),
+      E: resolveState('E', eCfg, ev.readiness_probe || ev.resource_limits || ev.tls_visibility || (n?.host_placement ? `Running on ${n.host_placement}` : '')),
+      L: resolveState('L', lCfg, ev.log_correlation || (lCfg ? 'Structured logging detected' : '')),
+      T: resolveState('T', tCfg, ev.otel_wiring || ev.trace_enabled || (tCfg ? 'OTel / trace propagation detected' : '')),
+    };
+  }
+
+  const meltStackNodes = $derived(
+    (blueprint?.nodes || []).filter((n) => n.runtime_type === 'collector')
   );
 
-  function sparklinePoints(snaps) {
-    if (!snaps || snaps.length < 2) return '';
-    const w = 96, h = 24;
-    return snaps.map((s, i) => {
-      const x = (i / (snaps.length - 1)) * w;
-      const y = h - (Math.max(0, Math.min(100, s.verified_score)) / 100) * h;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    }).join(' ');
+  const meltOverview = $derived.by(() => {
+    const out = {
+      M: { label: 'Metrics', verified: 0, configured: 0, total: 0 },
+      E: { label: 'Events', verified: 0, configured: 0, total: 0 },
+      L: { label: 'Logs', verified: 0, configured: 0, total: 0 },
+      T: { label: 'Traces', verified: 0, configured: 0, total: 0 },
+    };
+    for (const g of allGaps) {
+      const p = gapMeltPillar(g);
+      out[p].total += 1;
+      if (g.status === 'resolved') out[p].verified += 1;
+      else if (g.status === 'implemented') out[p].configured += 1;
+    }
+    return out;
+  });
+
+  const overviewSummary = $derived.by(() => {
+    const score = blueprint?.score || { overall: 0, app: 0, infra: 0, network: 0, total_checks: 0, resolved_checks: 0, implemented_checks: 0, open_gaps: 0, needs_human_gaps: 0 };
+    const nodes = blueprint?.nodes || [];
+    const apps = nodes.filter((n) => n.layer === 'app');
+    const hosts = nodes.filter((n) => n.runtime_type === 'host');
+    const workloads = nodes.filter((n) => n.layer === 'infra' && n.runtime_type !== 'host' && n.runtime_type !== 'collector' && n.runtime_type !== 'external' && !(hasK8s && n.platform === 'compose'));
+    const entrypoints = nodes.filter((n) => n.layer === 'network' && (n.kind === 'ingress' || n.kind === 'gateway' || n.kind === 'httproute'));
+    const quickWins = allGaps.filter((g) => g.quick_win && g.status !== 'resolved');
+
+    let verdict = 'Just getting started';
+    let advice = 'Connect live cluster/telemetry sync or tackle the Quick Wins below to build your baseline.';
+    if (score.overall >= 80) {
+      verdict = 'Production-ready visibility';
+      advice = 'Most critical paths are proven live. Keep periodic verification running to catch regressions.';
+    } else if (score.overall >= 50) {
+      verdict = 'Solid foundation, closing key blind spots';
+      advice = 'Core monitoring is proven live. Focus next on the remaining P0 gaps and trace continuity.';
+    } else if (score.overall >= 20) {
+      verdict = 'Partially visible — core signals verified';
+      advice = `${score.resolved_checks} checks are proven live. Next biggest win: resolve the top P0 gaps or run live verification on configured items.`;
+    } else if (score.implemented_checks > 0) {
+      verdict = 'Instrumentation exists, awaiting live proof';
+      advice = `${score.implemented_checks} checks are already configured in code/IaC — click Sync Cluster to prove them live.`;
+    }
+
+    const prioRank = { P0: 0, P1: 1, P2: 2 };
+    const topActions = allGaps
+      .filter((g) => g.status !== 'resolved')
+      .slice()
+      .sort((a, b) => {
+        const pa = prioRank[a.priority] ?? 2;
+        const pb = prioRank[b.priority] ?? 2;
+        if (pa !== pb) return pa - pb;
+        if (a.quick_win !== b.quick_win) return a.quick_win ? -1 : 1;
+        return a.title.localeCompare(b.title);
+      })
+      .slice(0, 6);
+
+    return { score, apps, hosts, workloads, entrypoints, quickWins, verdict, advice, topActions };
+  });
+
+  function plainWhy(ruleId) {
+    switch (ruleId) {
+      case 'red_metrics': return 'Without request rate, error, and latency metrics, slowdowns and outages go unnoticed until users complain.';
+      case 'infra_metrics': return 'Without server/container health metrics, CPU/memory exhaustion or crashes cannot be alerted on early.';
+      case 'readiness_probe': return 'Without a readiness check, traffic can be routed to a broken or still-starting container.';
+      case 'resource_limits': return 'Without memory/CPU limits, one misbehaving service can starve everything else on the same server.';
+      case 'log_correlation': return 'Correlated structured logs let engineers trace a single failing user request across services in seconds.';
+      case 'trace_enabled':
+      case 'trace_propagation': return 'Distributed traces show exactly which service or database call caused a slow checkout or error.';
+      case 'otel_wiring': return 'An OpenTelemetry Collector is already running in your cluster — wiring this service sends telemetry with minimal effort.';
+      case 'host_placement': return 'Knowing which physical server runs each workload tells you what breaks if a server goes down.';
+      case 'tls_visibility': return 'Monitoring TLS/HTTPS prevents surprise certificate expirations and unencrypted traffic.';
+      default: return 'Improves end-to-end visibility so on-call engineers can detect and diagnose failures faster.';
+    }
+  }
+
+  function meltQuestion(k) {
+    if (k === 'M') return 'Can we measure speed, traffic & error rates?';
+    if (k === 'E') return 'Do we catch crashes, bad deploys & cert expiry?';
+    if (k === 'L') return 'Can we search structured logs when things break?';
+    return 'Can we follow a user request end-to-end?';
+  }
+
+  const filteredGaps = $derived(
+    allGaps.filter((g) => {
+      if (filterLayer && g.layer !== filterLayer) return false;
+      if (filterStatus && g.status !== filterStatus) return false;
+      if (filterPillar && gapMeltPillar(g) !== filterPillar) return false;
+      if (quickWinsOnly && !g.quick_win) return false;
+      return true;
+    })
+  );
+
+  const selectedNode = $derived(selectedNodeId ? allNodes.find((n) => n.id === selectedNodeId) : null);
+  const selectedEdge = $derived(selectedEdgeId ? allEdges.find((e) => e.id === selectedEdgeId) : null);
+  const selectedGap = $derived(selectedGapId ? allGaps.find((g) => g.id === selectedGapId) : null);
+
+  function edgeHasOpenGap(e) {
+    const gs = gapsByTarget.get(e.id) || [];
+    return gs.some((g) => g.status !== 'resolved');
+  }
+
+  function nodeOpenGapCount(id) {
+    const gs = gapsByTarget.get(id) || [];
+    return gs.filter((g) => g.status !== 'resolved').length;
+  }
+
+  function statusClass(s) {
+    if (s === 'resolved') return 'ok';
+    if (s === 'implemented' || s === 'agent_in_progress' || s === 'needs_human') return 'warn';
+    if (s === 'regression') return 'danger';
+    return '';
+  }
+
+  function nodeClasses(n) {
+    const dimJourney = journeySpotlight && (activeLayer === 'unified' || activeLayer === 'app') && !journeySpotlight.has(n.id);
+    const dimSearch = searchMatches && !searchMatches.has(n.id);
+    const dimBlast = blastRadiusSet && !blastRadiusSet.has(n.id);
+    return [
+      'node-card',
+      'layer-' + n.layer,
+      n.runtime_type === 'host' ? 'host-node' : '',
+      selectedNodeId === n.id || blastNodeId === n.id ? 'selected' : '',
+      hoveredGapTarget === n.id ? 'hovered' : '',
+      dimJourney || dimSearch || dimBlast ? 'dimmed' : '',
+    ].filter(Boolean).join(' ');
+  }
+
+  function isJourneyEdge(e) {
+    return journeyEdgePairs.has(e.from + '->' + e.to);
   }
 
   function onCanvasPointerDown(e) {
@@ -157,15 +642,22 @@
     panStart = { x: e.clientX, y: e.clientY, px: panX, py: panY };
   }
 
+  function onNodePointerDown(e, n) {
+    e.stopPropagation();
+    selectedNodeId = n.id;
+    selectedEdgeId = null;
+    drawerTab = 'inspector';
+    if (diagramLocked) return;
+    const off = dragOffsets[n.id] || { dx: 0, dy: 0 };
+    draggingNode = n.id;
+    dragStart = { x: e.clientX, y: e.clientY, ox: off.dx, oy: off.dy };
+  }
+
   function onPointerMove(e) {
     if (draggingNode) {
-      const dx = (e.clientX - dragStart.x) / scale;
-      const dy = (e.clientY - dragStart.y) / scale;
-      const n = findMutableNode(draggingNode);
-      if (n) {
-        n.pos = { ...n.pos, x: Math.round(dragStart.nx + dx), y: Math.round(dragStart.ny + dy) };
-        n.pinned = true;
-      }
+      const dx = dragStart.ox + (e.clientX - dragStart.x) / scale;
+      const dy = dragStart.oy + (e.clientY - dragStart.y) / scale;
+      dragOffsets = { ...dragOffsets, [draggingNode]: { dx: Math.round(dx), dy: Math.round(dy) } };
       return;
     }
     if (panning) {
@@ -174,143 +666,337 @@
     }
   }
 
-  async function onPointerUp() {
-    if (draggingNode) {
-      const nid = draggingNode;
-      draggingNode = null;
-      const n = findMutableNode(nid);
-      if (n) {
-        overrides.nodes[nid] = { ...(overrides.nodes[nid] || {}), pinned: true, pos: n.pos };
-        if (isServer) {
-          try {
-            await fetch('/api/nodes/' + encodeURIComponent(nid) + '/pin', {
-              method: 'PATCH',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ pos: n.pos }),
-            });
-            notify('Pin saved for ' + n.label);
-          } catch (e) {
-            notify('Pin save failed: ' + e.message);
-          }
-        }
-      }
-    }
+  function onPointerUp() {
+    draggingNode = null;
     panning = false;
-  }
-
-  function findMutableNode(id) {
-    if (!blueprint?.layers) return null;
-    for (const lname of ['app', 'network', 'infra']) {
-      const found = (blueprint.layers[lname]?.nodes || []).find((x) => x.id === id);
-      if (found) return found;
-    }
-    return null;
-  }
-
-  function startNodeDrag(e, n) {
-    e.stopPropagation();
-    selectedNodeId = n.id;
-    draggingNode = n.id;
-    dragStart = { x: e.clientX, y: e.clientY, nx: n.pos?.x || 0, ny: n.pos?.y || 0 };
   }
 
   function onWheel(e) {
     e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.08 : 0.92;
-    scale = Math.max(0.35, Math.min(2.2, scale * factor));
+    const f = e.deltaY < 0 ? 1.08 : 0.92;
+    scale = Math.max(0.35, Math.min(2.0, scale * f));
   }
 
-  async function copyPrompt(text) {
-    try {
-      await navigator.clipboard.writeText(text);
-      notify('Agent prompt copied');
-    } catch {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
-      notify('Agent prompt copied');
+  function restoreLayout() {
+    dragOffsets = {};
+    setTimeout(resetView, 0);
+    notify('Restored nodes to original positions');
+  }
+
+  function resetView() {
+    dragOffsets = {};
+    if (!canvasWrapEl || layout.size === 0) {
+      panX = 24;
+      panY = 56;
+      scale = 0.85;
+      return;
     }
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const p of layout.values()) {
+      minX = Math.min(minX, p.x - 40);
+      minY = Math.min(minY, p.y - 50);
+      maxX = Math.max(maxX, p.x + p.w + 40);
+      maxY = Math.max(maxY, p.y + p.h + 40);
+    }
+    const vw = canvasWrapEl.clientWidth || 900;
+    const vh = (canvasWrapEl.clientHeight || 620) - 70;
+    const bw = Math.max(1, maxX - minX);
+    const bh = Math.max(1, maxY - minY);
+    scale = Math.max(0.35, Math.min(1.15, Math.min(vw / bw, vh / bh)));
+    panX = Math.round((vw - bw * scale) / 2 - minX * scale);
+    panY = Math.round(54 + (vh - bh * scale) / 2 - minY * scale);
   }
 
-  function openVerifyModal(task) {
-    const wi = workItemMap.get(task.gap_id);
-    receiptModal = {
-      task,
-      receipt: wi?.verification_receipt || blueprint?.receipts?.[task.gap_id] || null,
-    };
-    verifyTarget = '';
-  }
-
-  async function runLiveVerify() {
-    if (!receiptModal || !isServer) return;
+  async function triggerVerify(gapId = '') {
+    busy = gapId || 'all';
     try {
       const res = await fetch('/api/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          gap_key: receiptModal.task.gap_id,
-          target: verifyTarget,
-          method: verifyMethod,
-        }),
+        body: JSON.stringify(gapId ? { gap_id: gapId } : { all: true }),
       });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.error || 'HTTP ' + res.status);
-      receiptModal = { ...receiptModal, receipt: d.receipt };
-      await loadData();
-      notify('Verification ' + d.receipt.status);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'verify failed');
+      notify(`Verified ${data.result.checked} check(s): ${data.result.resolved?.length || 0} resolved`);
+      await load();
     } catch (e) {
-      notify(e.message);
+      notify('Verify failed: ' + e.message);
+    } finally {
+      busy = '';
     }
   }
 
-  async function runDispatch(task) {
-    if (!isServer || mode === 'strict') return;
-    sseOpen = true;
-    notify('Dispatching fix agent for ' + task.gap_id + '...');
+  async function triggerFix(gapId) {
+    busy = 'fix:' + gapId;
+    fixElapsed = 0;
+    fixLiveLines = [];
+    lastFixResult = null;
+    fixStatusBanner = `Running pi (${selectedModel || defaultModel || 'default'}) in isolated git worktree for ${gapId}...`;
+    drawerTab = 'gaps';
+    selectedGapId = gapId;
+    const timer = setInterval(() => { fixElapsed += 1; }, 1000);
     try {
-      const res = await fetch('/api/dispatch', {
+      const res = await fetch('/api/fix/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ gap_key: task.gap_id }),
+        body: JSON.stringify({ gap_id: gapId, model: selectedModel }),
       });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.error || 'HTTP ' + res.status);
-      notify(d.result?.pr_url ? 'Draft PR opened: ' + d.result.pr_url : 'Dispatch completed');
-      await loadData();
+      if (!res.ok || !res.body) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'fix failed');
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let doneResult = null;
+      let streamErr = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const chunk of parts) {
+          const evLine = chunk.split('\n').find((l) => l.startsWith('event: '));
+          const dataLine = chunk.split('\n').find((l) => l.startsWith('data: '));
+          if (!evLine || !dataLine) continue;
+          const ev = evLine.slice(7).trim();
+          const payload = JSON.parse(dataLine.slice(6));
+          if (ev === 'log' && payload.line) {
+            fixLiveLines = [...fixLiveLines.slice(-14), payload.line];
+          } else if (ev === 'done') {
+            doneResult = payload.result;
+          } else if (ev === 'error') {
+            streamErr = payload.error || 'fix failed';
+          }
+        }
+      }
+      if (streamErr) throw new Error(streamErr);
+      if (doneResult) {
+        lastFixResult = doneResult;
+        fixStatusBanner = doneResult.status === 'needs_human'
+          ? `Human handoff created for ${doneResult.recommendation?.target_team || 'team'} (${gapId})`
+          : `Fix verified in worktree (${doneResult.pr_url || doneResult.branch})`;
+        notify(fixStatusBanner);
+      }
+      await load();
     } catch (e) {
-      notify('Dispatch failed: ' + e.message);
+      fixStatusBanner = 'Fix error: ' + e.message;
+      notify('Fix failed: ' + e.message);
+    } finally {
+      clearInterval(timer);
+      busy = '';
     }
   }
 
-  async function patchWorkItem(gapKey, patch) {
-    if (!isServer) {
-      notify('Local edit staged (Export Overrides to save)');
-      return;
-    }
+  async function switchProject(projectId) {
+    if (!projectId || projectId === project?.id) return;
+    busy = 'proj';
     try {
-      const res = await fetch('/api/work-items/' + encodeURIComponent(gapKey), {
-        method: 'PATCH',
+      const res = await fetch('/api/projects/switch', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
+        body: JSON.stringify({ project_id: projectId }),
       });
       const d = await res.json();
-      if (!res.ok) throw new Error(d.error || 'HTTP ' + res.status);
-      await loadData();
+      if (!res.ok) throw new Error(d.error || 'switch failed');
+      project = d.project;
+      projects = d.projects || [];
+      blueprint = d.blueprint;
+      chatMessages = d.messages || [];
+      notesDraft = project?.context_notes || '';
+      selectedNodeId = null;
+      selectedEdgeId = null;
+      selectedGapId = null;
+      blastNodeId = '';
+      selectedJourneyId = blueprint?.journeys?.[0]?.id || '';
+      runtimeNs = '';
+      runtimePromURL = '';
+      runtimeLogsURL = '';
+      runtimeTracesURL = '';
+      runtimeSyncMsg = '';
+      await loadRuntimeConfig();
+      notify('Switched to project ' + (project?.name || projectId));
+      setTimeout(() => resetView(), 40);
+    } catch (e) {
+      notify('Switch project failed: ' + e.message);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function createProject() {
+    if (!newProjName.trim()) return;
+    busy = 'proj';
+    try {
+      const res = await fetch('/api/projects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: newProjName.trim() }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || 'failed');
+      newProjName = '';
+      selectedNodeId = null;
+      selectedEdgeId = null;
+      selectedGapId = null;
+      blastNodeId = '';
+      selectedJourneyId = '';
+      await load();
+      await loadRuntimeConfig();
+      notify('Created & switched to project ' + d.project.name);
     } catch (e) {
       notify(e.message);
+    } finally {
+      busy = '';
     }
   }
 
-  function exportOverrides() {
-    const blob = new Blob([JSON.stringify(overrides, null, 2) + '\n'], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'blueprint.overrides.json';
-    a.click();
-    URL.revokeObjectURL(a.href);
+  async function addSource() {
+    if (!newSourcePath.trim()) return;
+    busy = 'src';
+    try {
+      const res = await fetch('/api/projects/sources', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_id: project?.id, role: newSourceRole, path: newSourcePath.trim() }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || 'failed');
+      project = d.project;
+      newSourcePath = '';
+      notify('Added ' + newSourceRole + ' source');
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function removeSource(id) {
+    busy = 'rm:' + id;
+    try {
+      const res = await fetch('/api/projects/sources', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_id: project?.id, id }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || 'failed');
+      project = d.project;
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function saveNotes() {
+    busy = 'notes';
+    try {
+      const res = await fetch('/api/projects/notes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_id: project?.id, notes: notesDraft }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || 'failed');
+      project = d.project;
+      notify('Project context notes saved');
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function runProjectDiscovery(deepPi = false) {
+    busy = 'probe';
+    try {
+      const res = await fetch('/api/projects/probe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_id: project?.id, deep_pi: deepPi }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || 'probe failed');
+      await load();
+      showProjectModal = false;
+      notify('Discovery complete — diagram updated');
+    } catch (e) {
+      notify('Discovery failed: ' + e.message);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function sendChat() {
+    const msg = chatInput.trim();
+    if (!msg || busy === 'chat') return;
+    chatInput = '';
+    busy = 'chat';
+    const activeLabel = selectedModel || defaultModel || 'pi default';
+    chatLiveLines = [`Starting pi (${activeLabel})...`];
+    chatElapsed = 0;
+    chatMessages = [...chatMessages, { id: Date.now(), role: 'user', content: msg }];
+    const timer = setInterval(() => { chatElapsed += 1; }, 1000);
+    setTimeout(() => { if (chatScrollEl) chatScrollEl.scrollTop = chatScrollEl.scrollHeight; }, 10);
+
+    try {
+      const res = await fetch('/api/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_id: project?.id, message: msg, model: selectedModel }),
+      });
+      if (!res.ok || !res.body) {
+        const txt = await res.text();
+        throw new Error(txt || 'HTTP ' + res.status);
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let evName = 'message';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const block of parts) {
+          evName = 'message';
+          let dataLine = '';
+          for (const ln of block.split('\n')) {
+            if (ln.startsWith('event:')) evName = ln.slice(6).trim();
+            else if (ln.startsWith('data:')) dataLine += ln.slice(5).trim();
+          }
+          if (!dataLine) continue;
+          const d = JSON.parse(dataLine);
+          if (evName === 'status' && d.message) {
+            chatLiveLines = [...chatLiveLines.slice(-25), d.message];
+          } else if (evName === 'log' && d.line) {
+            chatLiveLines = [...chatLiveLines.slice(-25), d.line];
+          } else if (evName === 'error') {
+            throw new Error(d.error || 'chat failed');
+          } else if (evName === 'done') {
+            project = d.project || project;
+            blueprint = d.blueprint || blueprint;
+            chatMessages = d.messages || chatMessages;
+            if (d.applied_actions?.length) {
+              notify(`Applied ${d.applied_actions.length} diagram/project update(s)`);
+            }
+          }
+          if (chatScrollEl) chatScrollEl.scrollTop = chatScrollEl.scrollHeight;
+        }
+      }
+    } catch (e) {
+      chatMessages = [...chatMessages, { id: Date.now() + 1, role: 'assistant', content: 'Error: ' + e.message }];
+      notify('Chat error: ' + e.message);
+    } finally {
+      clearInterval(timer);
+      busy = '';
+      chatLiveLines = [];
+      setTimeout(() => { if (chatScrollEl) chatScrollEl.scrollTop = chatScrollEl.scrollHeight; }, 10);
+    }
   }
 </script>
 
@@ -318,113 +1004,385 @@
 
 <div class="shell">
   <header class="topbar">
-    <div class="brand">
-      <span>o11y-blueprint</span>
-      {#if blueprint}
-        <span class="pill">{blueprint.project}</span>
+    <div class="topbar-group">
+      <strong>◈ o11y-blueprint</strong>
+      {#if projects.length > 1}
+        <select
+          value={project?.id || ''}
+          onchange={(e) => switchProject(e.currentTarget.value)}
+          disabled={busy === 'proj'}
+          title="Switch active project"
+          style="max-width:170px;"
+        >
+          {#each projects as p (p.id)}
+            <option value={p.id}>{p.name} ({p.sources?.length || 0})</option>
+          {/each}
+        </select>
       {/if}
-      <span class="pill {mode}">{mode.toUpperCase()}</span>
+      <button onclick={() => (showProjectModal = true)} title="Configure projects, repos, GitOps, infra, and runtime sync">
+        {projects.length > 1 ? 'Project Setup' : `Project: ${project?.name || blueprint?.project || 'Setup'} (${project?.sources?.length || 0})`}
+      </button>
+      <div class="tabs">
+        <button class={activeLayer === 'overview' ? 'active' : ''} onclick={() => (activeLayer = 'overview')}>Overview</button>
+        <button class={activeLayer === 'unified' ? 'active' : ''} onclick={() => (activeLayer = 'unified')}>Unified</button>
+        <button class={activeLayer === 'app' ? 'active' : ''} onclick={() => (activeLayer = 'app')}>App · Journeys</button>
+        <button class={activeLayer === 'infra' ? 'active' : ''} onclick={() => (activeLayer = 'infra')}>Infra · Servers</button>
+        <button class={activeLayer === 'network' ? 'active' : ''} onclick={() => (activeLayer = 'network')}>Network · Hops</button>
+      </div>
     </div>
 
-    <div class="tabs">
-      {#each ['unified', 'app', 'network', 'infra'] as tab}
-        <button class:active={activeLayer === tab} onclick={() => (activeLayer = tab)}>
-          {tab[0].toUpperCase() + tab.slice(1)}
-        </button>
-      {/each}
-    </div>
-
-    <div style="display:flex;align-items:center;gap:10px;">
-      <span class="pill ok" title="Only runtime-verified / resolved items">
-        Verified {verifiedScore}%
-        {#if previewScore !== null}
-          <strong>&rarr; {previewScore}%</strong>
-        {/if}
-      </span>
-      <span class="pill warn" title="Static configured + verified items">
-        Configured {configuredScore}%
-      </span>
-      {#if snapshots.length >= 2}
-        <svg width="96" height="24" viewBox="0 0 96 24" aria-label="Score trend">
-          <polyline fill="none" stroke="#38bdf8" stroke-width="2" points={sparklinePoints(snapshots)} />
-        </svg>
+    <div class="topbar-group">
+      <input
+        type="search"
+        placeholder="Find component..."
+        style="width:165px;"
+        bind:value={searchQuery}
+      />
+      {#if blueprint?.score}
+        <span class="pill ok" title="Strictly runtime-validated score">Validated {blueprint.score.overall}%</span>
+        <span class="pill app">App {blueprint.score.app}%</span>
+        <span class="pill infra">Infra {blueprint.score.infra}%</span>
+        <span class="pill network">Net {blueprint.score.network}%</span>
       {/if}
-      {#if !isServer}
-        <button onclick={exportOverrides}>Export Overrides</button>
-      {:else}
-        <button onclick={() => (sseOpen = !sseOpen)}>SSE Logs ({sseLogs.length})</button>
+      {#if blueprint?.otel_collectors?.length}
+        <span class="pill ok" title={blueprint.otel_collectors.join(', ')}>OTel Agent ({blueprint.otel_collectors.length})</span>
+      {:else if blueprint}
+        <span class="pill warn" title="No OTel Collector detected in attached repos">No OTel Agent</span>
       {/if}
+      <button
+        disabled={busy === 'sync'}
+        onclick={() => (runtimeNs || runtimePromURL ? syncRuntime() : (showProjectModal = true))}
+        title="Read-only kubectl placement + Prometheus/VictoriaMetrics target sync"
+      >
+        {busy === 'sync' ? 'Syncing...' : 'Sync Cluster'}
+      </button>
+      <button disabled={busy === 'all'} onclick={() => triggerVerify('')}>
+        {busy === 'all' ? 'Verifying...' : 'Verify All'}
+      </button>
+      <button onclick={toggleTheme}>{lightTheme ? 'Dark' : 'Light'}</button>
     </div>
   </header>
 
   <div class="workspace">
+    {#if activeLayer === 'overview'}
+      <div class="overview-wrap">
+        <div class="ov-hero">
+          <div style="flex:1;min-width:240px;">
+            <div style="font-size:11px;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);font-weight:700;">
+              Plain-English Observability Summary · {project?.name || blueprint?.project || 'Project'}
+            </div>
+            <h2 style="margin:6px 0 4px;font-size:20px;">{overviewSummary.verdict}</h2>
+            <p style="margin:0;color:var(--muted);font-size:13px;line-height:1.5;">{overviewSummary.advice}</p>
+            <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
+              <button class="active" onclick={() => (activeLayer = 'unified')}>Open Full Architecture Map &rarr;</button>
+              <button onclick={() => { activeLayer = 'app'; }}>Explore User Journeys</button>
+              <button onclick={() => { drawerTab = 'gaps'; quickWinsOnly = true; }}>
+                View Quick Wins ({overviewSummary.quickWins.length})
+              </button>
+            </div>
+          </div>
+          <div class="ov-score-ring">
+            <div class="ov-score-num">{overviewSummary.score.overall}%</div>
+            <div style="font-size:11px;color:var(--muted);">Proven Live</div>
+          </div>
+        </div>
+
+        <div class="ov-stat-grid">
+          <div class="ov-stat">
+            <div class="ov-stat-val" style="color:var(--ok);">{overviewSummary.score.resolved_checks}</div>
+            <div class="ov-stat-lbl">Proven Live (Receipts)</div>
+          </div>
+          <div class="ov-stat">
+            <div class="ov-stat-val" style="color:var(--warn);">{overviewSummary.score.implemented_checks}</div>
+            <div class="ov-stat-lbl">Configured, Needs Proof</div>
+          </div>
+          <div class="ov-stat">
+            <div class="ov-stat-val" style="color:var(--danger);">{overviewSummary.score.open_gaps}</div>
+            <div class="ov-stat-lbl">Remaining Gaps</div>
+          </div>
+          <div class="ov-stat">
+            <div class="ov-stat-val" style="color:var(--app);">{overviewSummary.quickWins.length}</div>
+            <div class="ov-stat-lbl">Fast Quick Wins</div>
+          </div>
+        </div>
+
+        <div>
+          <h3 class="ov-section-title">How Well Can We See What's Happening? (MELT)</h3>
+          <div class="ov-melt-grid">
+            {#each ['M', 'E', 'L', 'T'] as k (k)}
+              {@const m = meltOverview[k]}
+              {@const pctVer = m.total ? Math.round((m.verified / m.total) * 100) : 0}
+              {@const pctCfg = m.total ? Math.round((m.configured / m.total) * 100) : 0}
+              <div class="ov-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <strong>{k} · {pillarName(k)}</strong>
+                  <span class="pill {pctVer >= 60 ? 'ok' : pctVer > 0 ? 'warn' : ''}">{m.verified} / {m.total} live</span>
+                </div>
+                <div style="font-size:12px;color:var(--muted);margin-top:4px;">{meltQuestion(k)}</div>
+                <div class="ov-bar">
+                  <div class="ov-bar-ver" style="width:{pctVer}%;"></div>
+                  <div class="ov-bar-cfg" style="width:{pctCfg}%;"></div>
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:11px;color:var(--muted);">
+                  <span>{m.verified} verified · {m.configured} configured</span>
+                  <button style="padding:2px 7px;font-size:11px;" onclick={() => { drawerTab = 'gaps'; filterPillar = k; }}>
+                    Inspect &rarr;
+                  </button>
+                </div>
+              </div>
+            {/each}
+          </div>
+        </div>
+
+        <div class="ov-two-col">
+          <div class="ov-card">
+            <h3 class="ov-section-title" style="margin-top:0;">System at a Glance</h3>
+            <div style="display:flex;flex-direction:column;gap:8px;font-size:12px;">
+              <div><strong>{overviewSummary.apps.length}</strong> application service{overviewSummary.apps.length === 1 ? '' : 's'}: <span style="color:var(--muted);">{overviewSummary.apps.map((n) => displayLabel(n)).slice(0, 8).join(', ')}{overviewSummary.apps.length > 8 ? ` +${overviewSummary.apps.length - 8} more` : ''}</span></div>
+              <div><strong>{overviewSummary.workloads.length}</strong> running container workloads / databases</div>
+              <div>
+                <strong>{overviewSummary.hosts.length}</strong> physical / cluster server{overviewSummary.hosts.length === 1 ? '' : 's'}:
+                {#if overviewSummary.hosts.length}
+                  <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:4px;">
+                    {#each overviewSummary.hosts as h (h.id)}
+                      <span class="pill infra">{h.label}{h.ip ? ` (${h.ip})` : ''}</span>
+                    {/each}
+                  </div>
+                {:else}
+                  <span style="color:var(--muted);">none attached yet</span>
+                {/if}
+              </div>
+              <div><strong>{overviewSummary.entrypoints.length}</strong> external ingress / gateway entrypoint{overviewSummary.entrypoints.length === 1 ? '' : 's'}</div>
+            </div>
+          </div>
+
+          <div class="ov-card">
+            <h3 class="ov-section-title" style="margin-top:0;">Observability Tools Already Installed</h3>
+            {#if meltStackNodes.length}
+              <div style="display:flex;flex-direction:column;gap:6px;">
+                {#each meltStackNodes as c (c.id)}
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;">
+                    <span><strong>{c.label}</strong></span>
+                    <span class="pill ok">{c.obs?.evidence?.melt_component || 'Observability'}</span>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <div style="font-size:12px;color:var(--muted);">
+                No OpenTelemetry Collector or monitoring backend detected in the attached repos yet. Attach your GitOps/observability manifests in <strong>Project Setup</strong> to map your telemetry pipeline.
+              </div>
+            {/if}
+          </div>
+        </div>
+
+        {#if journeys.length}
+          <div>
+            <h3 class="ov-section-title">Key User Journeys ({journeys.length})</h3>
+            <div class="ov-journey-list">
+              {#each journeys as j (j.id)}
+                <div class="ov-card" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+                  <div>
+                    <strong style="font-size:13px;">{j.name}</strong>
+                    <div style="font-size:12px;color:var(--muted);margin-top:3px;">
+                      {(j.steps || []).map(stepDisplay).join(' → ')}
+                    </div>
+                  </div>
+                  <button onclick={() => { selectedJourneyId = j.id; activeLayer = 'app'; }}>
+                    View Journey Map &rarr;
+                  </button>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        <div>
+          <h3 class="ov-section-title">What Should We Fix First? (Top Priorities)</h3>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            {#each overviewSummary.topActions as g (g.id)}
+              <div class="ov-card" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+                <div style="flex:1;min-width:240px;">
+                  <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+                    <span class="pill {g.priority === 'P0' ? 'danger' : g.priority === 'P1' ? 'warn' : ''}">{g.priority || 'P2'}</span>
+                    <span class="pill {g.layer}">{g.layer}</span>
+                    {#if g.quick_win}<span class="pill ok">Quick Win</span>{/if}
+                    <span class="pill {statusClass(g.status)}">{g.status}</span>
+                  </div>
+                  <div style="font-weight:600;font-size:13px;margin-top:5px;">{g.title} <span style="font-weight:400;color:var(--muted);">on {g.target_id}</span></div>
+                  <div style="font-size:12px;color:var(--muted);margin-top:3px;">{plainWhy(g.rule_id)}</div>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button class={g.status === 'implemented' ? 'active' : ''} disabled={busy === g.id} onclick={() => triggerVerify(g.id)}>
+                    {busy === g.id ? 'Checking...' : g.status === 'implemented' ? 'Verify Live' : 'Verify'}
+                  </button>
+                  <button disabled={busy === 'fix:' + g.id} onclick={() => triggerFix(g.id)}>
+                    {busy === 'fix:' + g.id ? 'Running...' : 'Try Agent Fix'}
+                  </button>
+                </div>
+              </div>
+            {/each}
+          </div>
+        </div>
+      </div>
+    {:else}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      class="canvas-wrap"
-      class:panning
+      bind:this={canvasWrapEl}
+      class={panning ? 'canvas-wrap panning' : 'canvas-wrap'}
       onpointerdown={onCanvasPointerDown}
       onwheel={onWheel}
     >
+      <div class="canvas-toolbar">
+        <div class="topbar-group">
+          {#if (activeLayer === 'app' || activeLayer === 'network' || activeLayer === 'unified') && journeys.length}
+            <select bind:value={selectedJourneyId}>
+              <option value="">All Journeys</option>
+              {#each journeys as j (j.id)}
+                <option value={j.id}>Journey: {j.name}</option>
+              {/each}
+            </select>
+          {/if}
+          {#if activeLayer === 'network'}
+            <button
+              class={netSubMode === 'journey' ? 'active' : ''}
+              disabled={!journeys.length}
+              onclick={() => (netSubMode = 'journey')}
+            >
+              Journey Hops
+            </button>
+            <button
+              class={netSubMode === 'host_flows' ? 'active' : ''}
+              onclick={() => (netSubMode = 'host_flows')}
+            >
+              Infra Host-to-Host
+            </button>
+          {/if}
+          {#if policyCount > 0 && (activeLayer === 'network' || activeLayer === 'unified')}
+            <button class={showPolicies ? 'active' : ''} onclick={() => (showPolicies = !showPolicies)}>
+              {showPolicies ? 'Hide' : 'Show'} Policies ({policyCount})
+            </button>
+          {/if}
+          {#if composeCount > 0 && hasK8s && (activeLayer === 'infra' || activeLayer === 'unified')}
+            <button class={showCompose ? 'active' : ''} onclick={() => (showCompose = !showCompose)}>
+              {showCompose ? 'Hide' : 'Show'} Dev Compose ({composeCount})
+            </button>
+          {/if}
+          {#if meltStackNodes.length && (activeLayer === 'infra' || activeLayer === 'unified')}
+            <button
+              class={showTelemetryFlow ? 'active' : ''}
+              onclick={() => (showTelemetryFlow = !showTelemetryFlow)}
+              title="Show OTel / telemetry export wires to collectors and trace/log backends"
+            >
+              {showTelemetryFlow ? 'Hide' : 'Show'} OTel Flow
+            </button>
+          {/if}
+          {#if blastNodeId}
+            <button class="active" onclick={() => (blastNodeId = '')}>
+              Clear Blast Radius ({blastJourneys.length} journeys)
+            </button>
+          {/if}
+          <button onclick={() => (plainLabels = !plainLabels)}>
+            Labels: {plainLabels ? 'Plain' : 'Technical'}
+          </button>
+          {#if activeJourney && (activeLayer === 'app' || activeLayer === 'network')}
+            <span class="pill app journey-crumb" title={activeJourney.steps.map(stepDisplay).join(' → ')}>
+              {activeJourney.steps.map(stepDisplay).join(' → ')}
+            </span>
+          {/if}
+        </div>
+        {#if toast}
+          <span class="pill warn">{toast}</span>
+        {/if}
+      </div>
+
       <div class="stage" style="transform: translate({panX}px, {panY}px) scale({scale});">
+        {#each layoutBands as band (band.title)}
+          <div class="lane-band" style="top:{band.top}px;height:{band.height}px;width:{band.width}px;">
+            <span class="lane-label">{band.title}</span>
+          </div>
+        {/each}
+
         <svg class="edges-svg">
-          {#each visibleEdges as arc (arc.id)}
-            {@const from = nodeById.get(arc.from)}
-            {@const to = nodeById.get(arc.to)}
-            {#if from && to}
-              {@const x1 = (from.pos?.x || 0) + (from.pos?.w || 210) / 2}
-              {@const y1 = (from.pos?.y || 0) + (from.pos?.h || 88) / 2}
-              {@const x2 = (to.pos?.x || 0) + (to.pos?.w || 210) / 2}
-              {@const y2 = (to.pos?.y || 0) + (to.pos?.h || 88) / 2}
-              {@const isBlind = blindArcSet.has(arc.from + '->' + arc.to)}
-              {@const isDim = simulatedFailId && !impactedSet.has(arc.from) && !impactedSet.has(arc.to)}
-              <line
-                x1={x1} y1={y1} x2={x2} y2={y2}
-                class:blind-arc={isBlind}
-                stroke={isBlind ? '#ef4444' : arc.relation_type === 'runs_on' ? '#a78bfa' : '#475569'}
-                stroke-width={hoveredTask && hoveredTask.target_id === arc.edge_id ? 3.5 : 1.75}
-                stroke-dasharray={arc.relation_type === 'runs_on' ? '4 4' : undefined}
-                opacity={isDim ? 0.15 : 0.85}
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 9 5 L 0 9 z" fill="context-stroke" />
+            </marker>
+          </defs>
+          {#each visibleEdges as e (e.id)}
+            {#if layout.get(e.from) && layout.get(e.to)}
+              <path
+                d={edgePath(e)}
+                fill="none"
+                stroke={hoveredGapTarget === e.id || selectedEdgeId === e.id
+                  ? 'var(--warn)'
+                  : e.relation === 'telemetry_flow'
+                    ? 'var(--ok)'
+                    : isJourneyEdge(e)
+                      ? 'var(--app)'
+                      : edgeHasOpenGap(e)
+                        ? 'var(--danger)'
+                        : e.relation === 'runs_on'
+                          ? 'var(--infra)'
+                          : 'var(--network)'}
+                stroke-width={hoveredGapTarget === e.id || selectedEdgeId === e.id || isJourneyEdge(e) ? 3.2 : 1.8}
+                stroke-dasharray={edgeHasOpenGap(e) || e.relation === 'runs_on' || e.relation === 'telemetry_flow' ? '6 4' : undefined}
+                marker-end="url(#arrow)"
+                opacity={(blastRadiusSet && (!blastRadiusSet.has(e.from) || !blastRadiusSet.has(e.to))) || (journeySpotlight && activeLayer === 'unified' && !isJourneyEdge(e)) ? 0.14 : 0.9}
+                class="edge-hit"
+                onclick={() => { selectedEdgeId = e.id; selectedNodeId = null; drawerTab = 'inspector'; }}
               />
             {/if}
           {/each}
         </svg>
 
         {#each visibleNodes as n (n.id)}
-          {@const nm = blueprint?.graph_metrics?.nodes?.[n.id]}
-          {@const isFail = simulatedFailId === n.id}
-          {@const isImpacted = simulatedFailId && impactedSet.has(n.id) && !isFail}
-          {@const isDim = simulatedFailId && !impactedSet.has(n.id)}
-          {@const isHover = hoveredTask && hoveredTask.target_id === n.id}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
           <div
-            class="node-card layer-{n.layer}"
-            class:selected={selectedNodeId === n.id}
-            class:hovered={isHover}
-            class:failed={isFail}
-            class:impacted={isImpacted}
-            class:dimmed={isDim}
-            style="left:{n.pos?.x || 0}px;top:{n.pos?.y || 0}px;width:{n.pos?.w || 210}px;"
-            onpointerdown={(e) => startNodeDrag(e, n)}
+            class={nodeClasses(n)}
+            style="left:{layout.get(n.id).x}px;top:{layout.get(n.id).y}px;width:{layout.get(n.id).w}px;cursor:{diagramLocked ? 'pointer' : 'grab'};"
+            onpointerdown={(e) => onNodePointerDown(e, n)}
+            onclick={() => { selectedNodeId = n.id; selectedEdgeId = null; drawerTab = 'inspector'; }}
           >
             <div class="node-head">
-              <span class="node-title">{n.label}</span>
-              {#if blueprint?.scores?.nodes?.[n.id] !== undefined}
-                <span class="pill">{blueprint.scores.nodes[n.id]}%</span>
+              <span class="node-title" title={n.id}>{displayLabel(n)}</span>
+              {#if nodeOpenGapCount(n.id) > 0}
+                <span class="pill warn">{nodeOpenGapCount(n.id)} gap{nodeOpenGapCount(n.id) > 1 ? 's' : ''}</span>
+              {:else}
+                <span class="pill ok">OK</span>
               {/if}
             </div>
             <div class="node-sub">
               <span>{n.kind || n.layer}</span>
-              {#if n.runtime?.type === 'host'}
-                <span class="pill">host</span>
+              {#if n.ip}
+                <span class="pill" style="font-family:var(--mono);">{n.ip}</span>
+              {/if}
+              {#if n.ports?.length}
+                <span class="pill" style="font-family:var(--mono);">:{n.ports.join(', :')}</span>
+              {/if}
+              {#if n.runtime_type === 'host'}
+                <span class="pill infra">{n.platform}</span>
+              {/if}
+              {#if n.runtime_type === 'collector'}
+                <span class="pill ok">{n.obs?.evidence?.melt_component || 'collector'}</span>
+              {:else}
+                {@const melt = nodeMelt(n)}
+                <span class="melt-chips">
+                  {#each ['M', 'E', 'L', 'T'] as k (k)}
+                    {#if melt[k].state !== 'na'}
+                      <span
+                        class="melt-chip {melt[k].state}"
+                        title="{pillarName(k)}: {melt[k].state} — {melt[k].detail}"
+                      >{k}</span>
+                    {/if}
+                  {/each}
+                </span>
               {/if}
               {#if n.discovered_in_runtime}
                 <span class="pill warn">runtime</span>
               {/if}
-              {#if nm?.spof}
-                <span class="pill danger">SPOF</span>
-              {/if}
-              {#if n.runtime?.placement?.label}
-                <span>@ {n.runtime.placement.label}</span>
+              {#if n.host_placement}
+                <span>@ {n.host_placement}</span>
               {/if}
             </div>
           </div>
@@ -432,183 +1390,443 @@
       </div>
 
       <div class="canvas-controls">
-        <button onclick={() => (scale = Math.min(2.2, scale * 1.15))}>+</button>
+        <button onclick={() => (scale = Math.min(2.0, scale * 1.15))}>+</button>
         <button onclick={() => (scale = Math.max(0.35, scale * 0.85))}>-</button>
-        <button onclick={() => { panX = 24; panY = 24; scale = 0.92; }}>Reset</button>
-        {#if simulatedFailId}
-          <button class="pill danger" onclick={() => (simulatedFailId = null)}>
-            Exit Outage Simulation
-          </button>
-        {/if}
+        <button onclick={resetView}>Fit Map</button>
+        <button
+          onclick={restoreLayout}
+          disabled={Object.keys(dragOffsets).length === 0}
+          title="Restore all dragged nodes to their original auto-layout positions"
+        >
+          Restore Positions
+        </button>
+        <button
+          class={diagramLocked ? 'active' : ''}
+          onclick={() => (diagramLocked = !diagramLocked)}
+          title={diagramLocked ? 'Unlock diagram to drag nodes' : 'Lock diagram to prevent accidental node dragging'}
+        >
+          {diagramLocked ? 'Locked' : 'Lock Diagram'}
+        </button>
       </div>
 
-      {#if toast}
-        <div style="position:absolute;top:12px;left:14px;z-index:30;" class="pill warn">{toast}</div>
-      {/if}
+      <div class="canvas-legend">
+        <span>── Verified / link</span>
+        <span style="color:#ef4444;">- - Visibility gap</span>
+        <span style="color:#a78bfa;">- - Runs on server/pod</span>
+      </div>
     </div>
+    {/if}
 
     <aside class="drawer">
-      <div class="drawer-scroll">
-        {#if selectedNode}
-          {@const sm = blueprint?.graph_metrics?.nodes?.[selectedNode.id]}
-          <div class="card">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-              <strong>{selectedNode.label}</strong>
-              <button onclick={() => (selectedNodeId = null)}>Close</button>
-            </div>
-            <p style="margin:6px 0;color:var(--muted);">{selectedNode.description || selectedNode.id}</p>
-            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
-              <span class="pill">{selectedNode.layer}</span>
-              {#if sm}
-                <span class="pill">Blast radius: {sm.blast_radius}</span>
-                {#if sm.spof}<span class="pill danger">SPOF</span>{/if}
-              {/if}
-            </div>
-            {#if selectedNode.layer === 'infra' || selectedNode.layer === 'network'}
-              <button
-                class:danger={simulatedFailId === selectedNode.id}
-                onclick={() => (simulatedFailId = simulatedFailId === selectedNode.id ? null : selectedNode.id)}
-              >
-                {simulatedFailId === selectedNode.id ? 'Stop Simulating Failure' : 'Simulate Failure'}
-              </button>
-            {/if}
-          </div>
-        {/if}
-
-        <div class="card">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <strong>Path to 100% Roadmap</strong>
-            <span class="pill">{blueprint?.gaps?.filter((g) => !g.dismissed).length || 0} gaps</span>
-          </div>
-
-          {#each blueprint?.plan?.phases || [] as phase (phase.phase)}
-            <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px;">
-              <button
-                class="phase-head"
-                onclick={() => (openPhases[phase.phase] = !openPhases[phase.phase])}
-              >
-                <span>{openPhases[phase.phase] ? '▾' : '▸'} {phase.name}</span>
-                <span class="pill ok">+{phase.points_gain} pts</span>
-              </button>
-
-              {#if openPhases[phase.phase]}
-                {#each phase.tasks as task (task.gap_id)}
-                  {@const wi = workItemMap.get(task.gap_id)}
-                  {@const status = wi?.status || (task.configured ? 'implemented' : 'open')}
-                  <!-- svelte-ignore a11y_no_static_element_interactions -->
-                  <div
-                    class="task-item"
-                    onmouseenter={() => (hoveredTask = task)}
-                    onmouseleave={() => (hoveredTask = null)}
-                  >
-                    <div style="display:flex;justify-content:space-between;gap:6px;">
-                      <strong>{task.title}</strong>
-                      <span class="pill">+{task.points_gain}</span>
-                    </div>
-                    <div style="font-size:11px;color:var(--muted);margin-top:3px;">
-                      {task.target_id} · blast {task.blast_radius} · {task.severity}
-                    </div>
-                    {#if status === 'implemented'}
-                      <div style="margin-top:5px;">
-                        <span class="pill warn">Needs Runtime Proof</span>
-                      </div>
-                    {:else if status === 'regression'}
-                      <div style="margin-top:5px;">
-                        <span class="pill danger">Regression</span>
-                      </div>
-                    {/if}
-                    {#if wi?.external_ref}
-                      <div style="margin-top:4px;font-size:11px;">
-                        PR: <a href={wi.external_ref} target="_blank" rel="noreferrer" style="color:var(--app);">{wi.external_ref}</a>
-                      </div>
-                    {/if}
-
-                    <div class="task-meta">
-                      <select
-                        value={status}
-                        onchange={(e) => patchWorkItem(task.gap_id, { status: e.currentTarget.value })}
-                      >
-                        <option value="open">open</option>
-                        <option value="in_progress">in_progress</option>
-                        <option value="implemented">implemented</option>
-                        <option value="regression">regression</option>
-                      </select>
-                      <input
-                        placeholder="owner"
-                        value={wi?.owner || ''}
-                        onchange={(e) => patchWorkItem(task.gap_id, { owner: e.currentTarget.value })}
-                      />
-                      <input
-                        placeholder="milestone"
-                        value={wi?.milestone || ''}
-                        onchange={(e) => patchWorkItem(task.gap_id, { milestone: e.currentTarget.value })}
-                      />
-                    </div>
-
-                    <div class="task-actions">
-                      <button onclick={() => copyPrompt(task.agent_prompt)}>Copy Agent Prompt</button>
-                      <button onclick={() => openVerifyModal(task)}>Verify Now</button>
-                      <button
-                        disabled={!isServer || mode === 'strict'}
-                        title={!isServer ? 'Requires Workspace Mode server' : mode === 'strict' ? 'Disabled in STRICT policy mode' : 'Dispatch BYOA fix agent in git worktree'}
-                        onclick={() => runDispatch(task)}
-                      >
-                        Fix &amp; Open PR
-                      </button>
-                    </div>
-                  </div>
-                {/each}
-              {/if}
-            </div>
-          {/each}
-        </div>
+      <div class="drawer-tabs">
+        <button class={drawerTab === 'chat' ? 'active' : ''} onclick={() => (drawerTab = 'chat')}>
+          Chat
+        </button>
+        <button class={drawerTab === 'inspector' ? 'active' : ''} onclick={() => (drawerTab = 'inspector')}>
+          Inspector
+        </button>
+        <button class={drawerTab === 'gaps' ? 'active' : ''} onclick={() => (drawerTab = 'gaps')}>
+          Gaps ({filteredGaps.length})
+        </button>
       </div>
 
-      {#if isServer && sseOpen}
-        <div class="sse-drawer">
-          <div class="sse-head">
-            <span>Live SSE Stream (/api/events)</span>
-            <button onclick={() => (sseOpen = false)}>Hide</button>
+      <div class="drawer-scroll">
+        {#if drawerTab === 'chat'}
+          <div class="chat-wrap">
+            <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;">
+              <span style="font-size:11px;color:var(--muted);white-space:nowrap;">Model:</span>
+              <select
+                style="flex:1;min-width:0;"
+                value={selectedModel}
+                onchange={(e) => saveSelectedModel(e.currentTarget.value)}
+                disabled={busy === 'chat'}
+              >
+                <option value="">pi default ({defaultModel || 'auto'})</option>
+                {#each availableModels as m (m.id)}
+                  <option value={m.id}>{m.provider} / {m.model}{m.context ? ` (${m.context})` : ''}</option>
+                {/each}
+              </select>
+              <button
+                onclick={clearChat}
+                disabled={busy === 'chat' || !chatMessages.length}
+                title="Clear chat history to reset context window (keeps Project Notes & diagram)"
+              >
+                Clear
+              </button>
+            </div>
+            <div class="chat-messages" bind:this={chatScrollEl}>
+              {#if !chatMessages.length && busy !== 'chat'}
+                <div class="chat-msg assistant" style="color:var(--muted);">
+                  Ask me to add repos (app, GitOps, infra), define User Journeys (e.g. "Add new job", "Add CV"), map server placement, or trigger discovery/verification. Every change updates the live diagram.
+                </div>
+              {/if}
+              {#each chatMessages as m (m.id)}
+                <div class="chat-msg {m.role}">
+                  <div style="font-size:10px;color:var(--muted);margin-bottom:3px;">{m.role === 'user' ? 'You' : 'o11y-chat (pi)'}</div>
+                  <div>{m.content}</div>
+                  {#if m.actions?.length}
+                    <div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;">
+                      {#each m.actions as a}
+                        <span class="pill ok">✓ {a.type}{a.path ? ': ' + a.path : a.journey?.name ? ': ' + a.journey.name : ''}</span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+              {#if busy === 'chat'}
+                <div class="chat-msg assistant thinking">
+                  <div style="display:flex;align-items:center;gap:7px;font-weight:600;">
+                    <span class="pulse-dot"></span>
+                    <span>o11y-chat ({selectedModel || defaultModel || 'pi'}) exploring... ({chatElapsed}s)</span>
+                  </div>
+                  {#if chatLiveLines.length}
+                    <div class="chat-live-log">{chatLiveLines.join('\n')}</div>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+            <div class="chat-input-row">
+              <input
+                style="flex:1;"
+                placeholder="Add repo, journey, placement, or ask to discover..."
+                bind:value={chatInput}
+                onkeydown={(e) => { if (e.key === 'Enter') sendChat(); }}
+                disabled={busy === 'chat'}
+              />
+              <button disabled={busy === 'chat' || !chatInput.trim()} onclick={sendChat}>
+                {busy === 'chat' ? '...' : 'Send'}
+              </button>
+            </div>
           </div>
-          <div class="sse-log">{sseLogs.length ? sseLogs.join('\n') : 'Connected — waiting for probe or dispatch events...'}</div>
-        </div>
-      {/if}
+        {:else if drawerTab === 'inspector'}
+          {#if selectedNode}
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong>{selectedNode.label}</strong>
+                <span class="pill {selectedNode.layer}">{selectedNode.layer}</span>
+              </div>
+              <div style="color:var(--muted);font-size:11px;margin-top:4px;">
+                {selectedNode.id} · {selectedNode.kind} {selectedNode.platform ? `· ${selectedNode.platform}` : ''}
+              </div>
+              {#if selectedNode.ip || selectedNode.ports?.length}
+                <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
+                  {#if selectedNode.ip}<span class="pill" style="font-family:var(--mono);">IP: {selectedNode.ip}</span>{/if}
+                  {#if selectedNode.ports?.length}<span class="pill" style="font-family:var(--mono);">Ports: {selectedNode.ports.join(', ')}</span>{/if}
+                </div>
+              {/if}
+              {#if selectedNode.host_placement}
+                <div style="margin-top:6px;font-size:12px;">Runs on server: <strong>{selectedNode.host_placement}</strong></div>
+              {/if}
+              {#if selectedNode.runs_on?.length}
+                <div style="margin-top:4px;font-size:12px;">Linked infra: {selectedNode.runs_on.join(', ')}</div>
+              {/if}
+              {#if selectedNode.source_files?.length}
+                <div style="margin-top:4px;font-size:11px;color:var(--muted);">Source: {selectedNode.source_files[0]}</div>
+              {/if}
+              <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                <button
+                  class={blastNodeId === selectedNode.id ? 'active' : ''}
+                  onclick={() => (blastNodeId = blastNodeId === selectedNode.id ? '' : selectedNode.id)}
+                >
+                  {blastNodeId === selectedNode.id ? 'Clear Blast Radius' : 'Highlight Blast Radius'}
+                </button>
+                {#if blastNodeId === selectedNode.id && blastJourneys.length}
+                  <span class="pill danger">Impacts {blastJourneys.length} journey{blastJourneys.length > 1 ? 's' : ''}: {blastJourneys.map((j) => j.name).join(', ')}</span>
+                {/if}
+              </div>
+            </div>
+
+            {#if selectedNode.runtime_type === 'collector'}
+              <div class="card">
+                <strong style="font-size:12px;">Observability Stack Component</strong>
+                <div style="margin-top:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                  <span class="pill ok">{selectedNode.obs?.evidence?.melt_component || 'Observability'}</span>
+                  {#if selectedNode.namespace}<span class="pill">ns: {selectedNode.namespace}</span>{/if}
+                </div>
+              </div>
+            {:else}
+              {@const sm = nodeMelt(selectedNode)}
+              <div class="card">
+                <strong style="font-size:12px;">MELT Already In Place</strong>
+                <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+                  {#each ['M', 'E', 'L', 'T'] as k (k)}
+                    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;font-size:11px;">
+                      <div>
+                        <strong>{k} · {pillarName(k)}</strong>
+                        <div style="color:var(--muted);margin-top:1px;">{sm[k].detail}</div>
+                      </div>
+                      <span class="pill {sm[k].state === 'verified' ? 'ok' : sm[k].state === 'configured' ? 'warn' : sm[k].state === 'missing' ? 'danger' : ''}">
+                        {sm[k].state}
+                      </span>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            {#each gapsByTarget.get(selectedNode.id) || [] as g (g.id)}
+              <div class="gap-card" onclick={() => { selectedGapId = g.id; drawerTab = 'gaps'; }}>
+                <div style="display:flex;justify-content:space-between;gap:6px;">
+                  <strong>{g.title}</strong>
+                  <span class="pill {statusClass(g.status)}">{g.status}</span>
+                </div>
+                <div class="gap-actions" onclick={(e) => e.stopPropagation()}>
+                  <button disabled={busy === g.id} onclick={() => triggerVerify(g.id)}>Verify</button>
+                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved'} onclick={() => triggerFix(g.id)}>Try Agent Fix</button>
+                </div>
+              </div>
+            {/each}
+          {:else if selectedEdge}
+            <div class="card">
+              <strong>{selectedEdge.from} &rarr; {selectedEdge.to}</strong>
+              <div style="color:var(--muted);font-size:11px;margin-top:4px;">
+                {selectedEdge.layer} · {selectedEdge.protocol || selectedEdge.relation} · TLS: {selectedEdge.tls || 'unknown'}
+              </div>
+            </div>
+            {#each gapsByTarget.get(selectedEdge.id) || [] as g (g.id)}
+              <div class="gap-card" onclick={() => { selectedGapId = g.id; drawerTab = 'gaps'; }}>
+                <div style="display:flex;justify-content:space-between;gap:6px;">
+                  <strong>{g.title}</strong>
+                  <span class="pill {statusClass(g.status)}">{g.status}</span>
+                </div>
+                <div class="gap-actions" onclick={(e) => e.stopPropagation()}>
+                  <button disabled={busy === g.id} onclick={() => triggerVerify(g.id)}>Verify</button>
+                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved'} onclick={() => triggerFix(g.id)}>Try Agent Fix</button>
+                </div>
+              </div>
+            {/each}
+          {:else}
+            <div class="card" style="color:var(--muted);">
+              Click any node or wire on the diagram to inspect its MELT signals, backing servers/pods, network hops, and gaps.
+            </div>
+            {#if meltStackNodes.length}
+              <div class="card">
+                <strong style="font-size:12px;">Observability Stack Detected ({meltStackNodes.length})</strong>
+                <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+                  {#each meltStackNodes as c (c.id)}
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11px;">
+                      <button style="padding:2px 6px;font-size:11px;" onclick={() => { selectedNodeId = c.id; }}>
+                        {c.label}
+                      </button>
+                      <span class="pill ok">{c.obs?.evidence?.melt_component || 'Observability'}</span>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          {/if}
+        {:else}
+          <div class="melt-bar">
+            <button class={filterPillar === '' ? 'active' : ''} onclick={() => (filterPillar = '')}>
+              All ({allGaps.length})
+            </button>
+            {#each ['M', 'E', 'L', 'T'] as k (k)}
+              <button
+                class={filterPillar === k ? 'active' : ''}
+                onclick={() => (filterPillar = filterPillar === k ? '' : k)}
+                title="{meltOverview[k].label}: {meltOverview[k].verified} verified, {meltOverview[k].configured} configured, {meltOverview[k].total} total"
+              >
+                {k} {meltOverview[k].verified}/{meltOverview[k].total}
+              </button>
+            {/each}
+          </div>
+
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <select style="flex:1;" bind:value={filterLayer}>
+              <option value="">All Layers</option>
+              <option value="app">App</option>
+              <option value="infra">Infra</option>
+              <option value="network">Network</option>
+            </select>
+            <select style="flex:1;" bind:value={filterStatus}>
+              <option value="">All Statuses</option>
+              <option value="open">open</option>
+              <option value="agent_in_progress">agent_in_progress</option>
+              <option value="needs_human">needs_human</option>
+              <option value="implemented">implemented</option>
+              <option value="resolved">resolved</option>
+              <option value="regression">regression</option>
+            </select>
+            <button
+              class={quickWinsOnly ? 'active' : ''}
+              onclick={() => (quickWinsOnly = !quickWinsOnly)}
+              title="Show only fast, single-file in-repo Quick Wins"
+            >
+              Quick Wins
+            </button>
+          </div>
+
+          {#if busy.startsWith('fix:') || fixStatusBanner}
+            <div class="card" style="border-color:{busy.startsWith('fix:') ? 'var(--app)' : fixStatusBanner.startsWith('Fix error:') ? 'var(--danger)' : 'var(--ok)'};">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <div style="display:flex;align-items:center;gap:6px;">
+                  {#if busy.startsWith('fix:')}<span class="pulse-dot"></span>{/if}
+                  <strong style="font-size:12px;">
+                    {busy.startsWith('fix:') ? `Agent Fix running (${fixElapsed}s)` : 'Agent Fix Status'}
+                  </strong>
+                </div>
+                {#if !busy.startsWith('fix:')}
+                  <button onclick={() => { fixStatusBanner = ''; lastFixResult = null; }}>Dismiss</button>
+                {/if}
+              </div>
+              <div style="margin-top:5px;font-size:11px;color:var(--muted);">{fixStatusBanner}</div>
+              {#if fixLiveLines.length}
+                <div class="chat-log" style="margin-top:6px;">{fixLiveLines.join('\n')}</div>
+              {/if}
+              {#if lastFixResult?.summary}
+                <div style="margin-top:5px;font-size:11px;">{lastFixResult.summary}</div>
+              {/if}
+              {#if lastFixResult?.diff_stat}
+                <pre class="code" style="margin-top:6px;">{lastFixResult.diff_stat}</pre>
+              {/if}
+            </div>
+          {/if}
+
+          {#if selectedGap}
+            <div class="card">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong>{selectedGap.title}</strong>
+                <button onclick={() => (selectedGapId = null)}>Close</button>
+              </div>
+              <div style="font-size:11px;color:var(--muted);margin-top:3px;">{selectedGap.id}</div>
+
+              {#if selectedGap.status === 'needs_human' && selectedGap.recommendation}
+                <div style="margin-top:8px;">
+                  <span class="pill warn">Human Handoff &rarr; {selectedGap.recommendation.target_team}</span>
+                  <p style="margin:6px 0 4px;"><strong>Impact:</strong> {selectedGap.recommendation.impact}</p>
+                  <pre class="code">{selectedGap.recommendation.exact_action}</pre>
+                </div>
+              {:else if selectedGap.verification_receipt}
+                <div style="margin-top:8px;">
+                  <span class="pill ok">Runtime Verification Receipt</span>
+                  <pre class="code">{JSON.stringify(selectedGap.verification_receipt, null, 2)}</pre>
+                </div>
+              {:else if selectedGap.pr_url}
+                <div style="margin-top:8px;">
+                  <span class="pill warn">Draft PR:</span>
+                  <a href={selectedGap.pr_url} target="_blank" rel="noreferrer" style="color:var(--app);">{selectedGap.pr_url}</a>
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          {#each filteredGaps as g (g.id)}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class={selectedGapId === g.id ? 'gap-card selected' : 'gap-card'}
+              onmouseenter={() => (hoveredGapTarget = g.target_id)}
+              onmouseleave={() => (hoveredGapTarget = null)}
+              onclick={() => (selectedGapId = g.id)}
+            >
+              <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;flex-wrap:wrap;">
+                <div style="display:flex;gap:4px;align-items:center;">
+                  {#if g.priority}
+                    <span class="pill {g.priority === 'P0' ? 'danger' : g.priority === 'P1' ? 'warn' : ''}">{g.priority}</span>
+                  {/if}
+                  <span class="pill" title={pillarName(gapMeltPillar(g))}>{gapMeltPillar(g)}</span>
+                  <span class="pill {g.layer}">{g.layer}</span>
+                  {#if g.quick_win}
+                    <span class="pill ok">Quick Win</span>
+                  {/if}
+                </div>
+                <span class="pill {statusClass(g.status)}">{g.status}</span>
+              </div>
+              <div style="margin-top:5px;font-weight:600;">{g.title}</div>
+              <div style="font-size:11px;color:var(--muted);margin-top:2px;">
+                {g.target_id}
+                {#if g.status === 'implemented'} · <span style="color:var(--warn);">Configured in code/IaC — click Verify</span>{/if}
+              </div>
+              <div class="gap-actions" onclick={(e) => e.stopPropagation()}>
+                <button class={g.status === 'implemented' ? 'active' : ''} disabled={busy === g.id} onclick={() => triggerVerify(g.id)}>
+                  {busy === g.id ? 'Checking...' : g.status === 'implemented' ? 'Verify Live' : 'Verify'}
+                </button>
+                <button disabled={busy === 'fix:' + g.id || g.status === 'resolved'} onclick={() => triggerFix(g.id)}>
+                  {busy === 'fix:' + g.id ? 'Running pi...' : 'Try Agent Fix'}
+                </button>
+              </div>
+            </div>
+          {/each}
+        {/if}
+      </div>
     </aside>
   </div>
 </div>
 
-{#if receiptModal}
+{#if showProjectModal}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="modal-backdrop" onclick={() => (receiptModal = null)}>
+  <div class="modal-backdrop" onclick={() => (showProjectModal = false)}>
     <div class="modal" onclick={(e) => e.stopPropagation()}>
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <strong>Verification Receipt</strong>
-        <button onclick={() => (receiptModal = null)}>Close</button>
+        <strong>Project Context &amp; Multi-Repo Setup</strong>
+        <button onclick={() => (showProjectModal = false)}>Close</button>
       </div>
-      <p style="color:var(--muted);margin:6px 0;">{receiptModal.task.gap_id}</p>
 
-      {#if receiptModal.receipt}
-        <pre class="code">{JSON.stringify(receiptModal.receipt, null, 2)}</pre>
-      {:else}
-        <p style="color:var(--muted);">No runtime verification receipt recorded yet.</p>
-      {/if}
+      <div style="display:flex;gap:6px;">
+        <input style="flex:1;" placeholder="New project name (e.g. easyshortlist)" bind:value={newProjName} />
+        <button disabled={busy === 'proj' || !newProjName.trim()} onclick={createProject}>Create / Switch</button>
+      </div>
 
-      {#if isServer}
-        <div style="display:flex;gap:6px;margin-top:10px;">
-          <select bind:value={verifyMethod}>
-            <option value="http-probe">http-probe</option>
-            <option value="tls-check">tls-check</option>
-          </select>
-          <input style="flex:1;" placeholder="https://service.example/healthz" bind:value={verifyTarget} />
-          <button
-            disabled={mode === 'strict' || !verifyTarget}
-            title={mode === 'strict' ? 'Live verify disabled in STRICT mode' : 'Run read-only live check'}
-            onclick={runLiveVerify}
-          >
-            Run Check
-          </button>
+      <div class="card">
+        <strong>Attached Sources ({project?.sources?.length || 0})</strong>
+        <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+          {#each project?.sources || [] as s (s.id)}
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <div><span class="pill {s.role === 'app' ? 'app' : s.role === 'gitops' ? 'network' : 'infra'}">{s.role}</span> <span style="font-family:var(--mono);font-size:11px;">{s.path}</span></div>
+              <button onclick={() => removeSource(s.id)}>Remove</button>
+            </div>
+          {/each}
         </div>
-      {/if}
+        <div style="display:flex;gap:6px;margin-top:10px;">
+          <select bind:value={newSourceRole}>
+            <option value="app">app repo</option>
+            <option value="gitops">gitops repo</option>
+            <option value="infra">infra repo</option>
+            <option value="k8s_dump">k8s_dump JSON</option>
+            <option value="prom_targets">prom_targets JSON</option>
+          </select>
+          <input style="flex:1;" placeholder="/mnt/dev/projects/bakuran-infra/hosts" bind:value={newSourcePath} />
+          <button disabled={busy === 'src' || !newSourcePath.trim()} onclick={addSource}>Add</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <strong>Live Runtime Sync (Strictly Read-Only)</strong>
+        <div style="font-size:11px;color:var(--muted);margin-top:4px;">
+          Captures live Pod→Server placement via local <code>kubectl get</code> and scrape targets from Prometheus/VictoriaMetrics (supports <code>http://...</code> or <code>k8s://namespace/service:port</code>).
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+          <div style="display:flex;gap:6px;">
+            <input style="width:150px;" placeholder="K8s namespace" bind:value={runtimeNs} />
+            <input style="flex:1;" placeholder="Metrics: k8s://monitoring/victoriametrics:8428" bind:value={runtimePromURL} />
+          </div>
+          <div style="display:flex;gap:6px;">
+            <input style="flex:1;" placeholder="Logs: k8s://observability/victorialogs:9428" bind:value={runtimeLogsURL} />
+            <input style="flex:1;" placeholder="Traces: k8s://observability/victoria-traces:10428" bind:value={runtimeTracesURL} />
+            <button disabled={busy === 'sync' || (!runtimeNs.trim() && !runtimePromURL.trim() && !runtimeLogsURL.trim() && !runtimeTracesURL.trim())} onclick={syncRuntime}>
+              {busy === 'sync' ? 'Syncing...' : 'Sync & Verify'}
+            </button>
+          </div>
+        </div>
+        {#if runtimeSyncMsg}
+          <div style="font-size:11px;color:var(--muted);margin-top:6px;">{runtimeSyncMsg}</div>
+        {/if}
+      </div>
+
+      <div class="card">
+        <strong>Project Context Notes (fed to discovery &amp; chat)</strong>
+        <textarea rows="4" style="margin-top:6px;" placeholder="Describe user journeys, where K8s/GitOps manifests live, which team owns what..." bind:value={notesDraft}></textarea>
+        <div style="display:flex;justify-content:space-between;gap:8px;margin-top:8px;">
+          <button disabled={busy === 'notes'} onclick={saveNotes}>Save Notes</button>
+          <div style="display:flex;gap:6px;">
+            <button disabled={busy === 'probe'} onclick={() => runProjectDiscovery(false)}>
+              {busy === 'probe' ? 'Discovering...' : 'Run Discovery'}
+            </button>
+            <button disabled={busy === 'probe'} onclick={() => runProjectDiscovery(true)}>
+              Deep Discovery (pi)
+            </button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 {/if}

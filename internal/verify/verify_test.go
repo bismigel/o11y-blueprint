@@ -1,0 +1,136 @@
+package verify_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/bismigel/o11y-blueprint/internal/graph"
+	"github.com/bismigel/o11y-blueprint/internal/model"
+	"github.com/bismigel/o11y-blueprint/internal/probes"
+	"github.com/bismigel/o11y-blueprint/internal/scorer"
+	"github.com/bismigel/o11y-blueprint/internal/store"
+	"github.com/bismigel/o11y-blueprint/internal/verify"
+)
+
+func TestStrictValidationLifecycleAndValidatedScore(t *testing.T) {
+	ctx := context.Background()
+	fixture := filepath.Join("..", "..", "examples", "checkout-platform")
+	st, err := store.Open(filepath.Join(t.TempDir(), "workspace.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. Initial discovery -> all detected gaps are open, validated score is 0%.
+	raw, err := probes.Run(ctx, probes.Options{
+		RepoPath: fixture,
+		IaCPaths: []string{filepath.Join(fixture, "infra-repo")},
+		K8sDump:  filepath.Join(fixture, "k8s-dump.json"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bp := graph.Build(raw)
+	if err := st.SaveDiscovery(ctx, bp); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _ := st.LoadBlueprint(ctx)
+	s0 := scorer.Calculate(loaded)
+	if s0.Overall != 0 || s0.ResolvedChecks != 0 {
+		t.Fatalf("expected 0%% validated score before runtime verification, got %+v", s0)
+	}
+
+	// 2. Mark a gap `implemented` -> MUST NOT increase validated score!
+	targetGap := "app:checkout-api:red_metrics"
+	if _, err := st.SetImplemented(ctx, targetGap); err != nil {
+		// Fall back to any infra_metrics gap if checkout-api already had red_metrics statically.
+		for _, g := range loaded.Gaps {
+			if g.RuleID == "infra_metrics" || g.RuleID == "red_metrics" {
+				targetGap = g.ID
+				break
+			}
+		}
+		if _, err := st.SetImplemented(ctx, targetGap); err != nil {
+			t.Fatalf("set implemented %s: %v", targetGap, err)
+		}
+	}
+	loaded, _ = st.LoadBlueprint(ctx)
+	sImpl := scorer.Calculate(loaded)
+	if sImpl.Overall != 0 || sImpl.ImplementedChecks == 0 {
+		t.Fatalf("implemented gaps must NOT increase validated score: %+v", sImpl)
+	}
+
+	// 3. Passing runtime verify against prom-targets.json -> attaches receipt, moves to resolved, increases score!
+	vRes, err := verify.Run(ctx, verify.Options{
+		Store:       st,
+		All:         true,
+		K8sDump:     filepath.Join(fixture, "k8s-dump.json"),
+		PromTargets: []string{filepath.Join(fixture, "prom-targets.json")},
+	})
+	if err != nil {
+		t.Fatalf("verify.Run: %v", err)
+	}
+	if len(vRes.Resolved) == 0 {
+		t.Fatalf("expected at least 1 resolved gap from checkout-platform prom-targets.json, got %+v", vRes)
+	}
+	g, _ := st.GetGap(ctx, targetGap)
+	if g.Status != model.StatusResolved || g.Receipt == nil || g.Receipt.Status != "pass" {
+		t.Fatalf("expected resolved gap with passing receipt, got %+v", g)
+	}
+	loaded, _ = st.LoadBlueprint(ctx)
+	sResolved := scorer.Calculate(loaded)
+	if sResolved.Overall <= sImpl.Overall || sResolved.ResolvedChecks == 0 {
+		t.Fatalf("expected validated score to increase after runtime verification: before=%+v after=%+v", sImpl, sResolved)
+	}
+
+	// 4. Subsequent failing check on a resolved gap -> reopens as regression and drops score.
+	downProm := filepath.Join(t.TempDir(), "down-prom.json")
+	_ = os.WriteFile(downProm, []byte(`[{"labels":{"service":"checkout-api","namespace":"checkout"},"health":"down"}]`), 0o644)
+	if _, err := verify.Run(ctx, verify.Options{
+		Store:       st,
+		GapID:       targetGap,
+		PromTargets: []string{downProm},
+	}); err != nil {
+		t.Fatalf("verify fail check: %v", err)
+	}
+	gReg, _ := st.GetGap(ctx, targetGap)
+	if gReg.Status != model.StatusRegression {
+		t.Fatalf("expected regression on failing re-verification, got %s", gReg.Status)
+	}
+}
+
+func TestSyncRuntimeReadOnlyK8sProxy(t *testing.T) {
+	dir := t.TempDir()
+	var calls []string
+	res, err := verify.SyncRuntime(context.Background(), verify.SyncOptions{
+		OutDir:    dir,
+		Namespace: "easyshortlist",
+		PromURL:   "k8s://monitoring/victoriametrics:8428",
+		ExecRunner: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+			calls = append(calls, strings.Join(args, " "))
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "/api/v1/targets") {
+				return []byte(`{"status":"success","data":{"activeTargets":[{"labels":{"namespace":"easyshortlist","service":"app","job":"easyshortlist"},"health":"up"}]}}`), nil
+			}
+			if strings.Contains(joined, "get nodes") {
+				return []byte(`{"items":[{"kind":"Node","metadata":{"name":"sitaw-amd"},"status":{"addresses":[{"type":"InternalIP","address":"192.168.10.82"}]}}]}`), nil
+			}
+			return []byte(`{"items":[{"kind":"Pod","metadata":{"name":"app-1","namespace":"easyshortlist"},"spec":{"nodeName":"sitaw-amd"}}]}`), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncRuntime failed: %v", err)
+	}
+	if res.K8sItemCount != 2 {
+		t.Fatalf("expected 2 merged k8s items, got %d", res.K8sItemCount)
+	}
+	if res.PromTargetCount != 1 {
+		t.Fatalf("expected 1 prom target, got %d", res.PromTargetCount)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 read-only kubectl calls, got %d: %v", len(calls), calls)
+	}
+}

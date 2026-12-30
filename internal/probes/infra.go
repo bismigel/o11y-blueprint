@@ -7,261 +7,26 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 
 	"github.com/bismigel/o11y-blueprint/internal/model"
 	"gopkg.in/yaml.v3"
 )
 
-type podPlacement struct {
-	OwnerKind string
-	OwnerName string
-	Namespace string
-	NodeName  string
-	Evidence  string
-}
-
-type infraProbeResult struct {
-	Nodes           []*model.Node
-	Placements      []podPlacement
-	DumpVirtualPath string
-	DumpItems       int
-}
-
 var (
 	nixHostRe       = regexp.MustCompile(`\bnetworking\.hostName\s*=\s*"([a-zA-Z0-9][\w.-]*)"\s*;`)
-	tfResourceRe    = regexp.MustCompile(`resource\s+"(kubernetes_deployment|kubernetes_stateful_set|kubernetes_cron_job|kubernetes_daemon_set|aws_ecs_service|aws_eks_cluster|aws_instance|google_compute_instance|azurerm_linux_virtual_machine)"\s+"([^"]+)"`)
+	nixIPRe         = regexp.MustCompile(`\baddress\s*=\s*(?:\[\s*)?"(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?"`)
+	nixNodeIPRe     = regexp.MustCompile(`--(?:node-ip|advertise-address)=(\d{1,3}(?:\.\d{1,3}){3})`)
+	tfResourceRe    = regexp.MustCompile(`resource\s+"(kubernetes_deployment|kubernetes_stateful_set|aws_ecs_service|aws_instance|google_compute_instance|azurerm_linux_virtual_machine)"\s+"([^"]+)"`)
 	ansibleNameRe   = regexp.MustCompile(`(?i)(?:^|/)(?:inventory|hosts)(?:[-_.][^/]*)?\.ya?ml$`)
 	ansibleHintRe   = regexp.MustCompile(`(?m)^\s*ansible_(?:host|connection):`)
 	rsHashSuffixRe  = regexp.MustCompile(`-[a-z0-9]{5,10}$`)
 	datastoreImgRe  = regexp.MustCompile(`(?i)postgres|mysql|redis|mongo|mariadb|kafka`)
+	envHostPortRe   = regexp.MustCompile(`^(?:https?://)?([a-zA-Z0-9][a-zA-Z0-9.-]*):(\d+)(?:/.*)?$`)
+	o11yCollectorRe = regexp.MustCompile(`(?i)otel-collector|otel-logs|opentelemetry-?collector|victoriametrics|victorialogs|victoria-traces|vmalert|grafana|prometheus|tempo|jaeger|loki|fluent-bit|promtail|alloy|blackbox-exporter|kube-state-metrics|node-exporter`)
 )
 
-func probeInfra(ctx context.Context, files []SourceFile, k8sDumpPath string) (infraProbeResult, error) {
-	byID := map[string]*model.Node{}
-	add := func(n *model.Node) {
-		if ex, ok := byID[n.ID]; ok {
-			for _, sf := range n.SourceFiles {
-				ex.SourceFiles = appendUnique(ex.SourceFiles, sf)
-			}
-			mergeObs(&ex.Obs, &n.Obs)
-			if ex.Runtime == nil {
-				ex.Runtime = n.Runtime
-			}
-			return
-		}
-		byID[n.ID] = n
-	}
-
-	for _, f := range files {
-		select {
-		case <-ctx.Done():
-			return infraProbeResult{}, ctx.Err()
-		default:
-		}
-		lower := strings.ToLower(f.Path)
-
-		// 1. NixOS host definitions (networking.hostName = "...";)
-		if strings.HasSuffix(lower, ".nix") {
-			lines := strings.Split(f.Content, "\n")
-			for i, ln := range lines {
-				clean := strings.SplitN(ln, "#", 2)[0]
-				if m := nixHostRe.FindStringSubmatch(clean); m != nil {
-					host := m[1]
-					add(&model.Node{
-						ID:          "infra-host-" + Slug(host),
-						Layer:       "infra",
-						Label:       host,
-						Description: "NixOS host " + host,
-						Service:     Slug(host),
-						Kind:        "host",
-						Zone:        "hosts",
-						SourceFiles: []string{f.Path},
-						Runtime:     &model.RuntimeInfo{Type: "host", Platform: "nixos", Source: fmt.Sprintf("%s:%d", f.Path, i+1)},
-						Identity:    &model.Identity{Name: Slug(host), Hosts: []string{strings.ToLower(host)}},
-						Obs:         model.Observability{Evidence: map[string]string{}},
-					})
-				}
-			}
-			continue
-		}
-
-		// 2. Terraform compute/workload resources
-		if strings.HasSuffix(lower, ".tf") {
-			for _, m := range tfResourceRe.FindAllStringSubmatchIndex(f.Content, -1) {
-				rtype := f.Content[m[2]:m[3]]
-				rname := f.Content[m[4]:m[5]]
-				isHost := rtype == "aws_instance" || rtype == "google_compute_instance" || rtype == "azurerm_linux_virtual_machine"
-				rtType := "workload"
-				if isHost {
-					rtType = "host"
-				}
-				add(&model.Node{
-					ID:          fmt.Sprintf("infra-tf-%s-%s", Slug(rtype), Slug(rname)),
-					Layer:       "infra",
-					Label:       rtype + " " + rname,
-					Description: "Terraform " + rtype + " " + rname,
-					Service:     Slug(rname),
-					Kind:        Slug(rtype),
-					Zone:        "terraform",
-					SourceFiles: []string{f.Path},
-					Runtime:     &model.RuntimeInfo{Type: rtType, Platform: "terraform", Source: fmt.Sprintf("%s:%d", f.Path, LineOf(f.Content, m[0]))},
-					Identity:    &model.Identity{Name: Slug(rname)},
-					Obs:         model.Observability{Evidence: map[string]string{}},
-				})
-			}
-			continue
-		}
-
-		if !strings.HasSuffix(lower, ".yml") && !strings.HasSuffix(lower, ".yaml") {
-			continue
-		}
-
-		// 3. Ansible YAML inventory hosts
-		if ansibleNameRe.MatchString(f.Path) || ansibleHintRe.MatchString(f.Content) {
-			for _, hn := range parseAnsibleHosts(f) {
-				add(hn)
-			}
-		}
-
-		// 4. Docker Compose services
-		if strings.Contains(filepath.Base(lower), "compose") {
-			for _, cn := range parseComposeServices(f) {
-				add(cn)
-			}
-		}
-
-		// 5. Kubernetes YAML workloads
-		for _, kn := range parseK8sYAMLInfra(f) {
-			add(kn)
-		}
-	}
-
-	// Build initial node slice.
-	nodes := make([]*model.Node, 0, len(byID))
-	for _, n := range byID {
-		nodes = append(nodes, n)
-	}
-
-	var placements []podPlacement
-	var dumpVirtual string
-	var dumpItems int
-
-	// 6. Fuse --k8s-dump runtime snapshot (Deployment, StatefulSet, DaemonSet, Job, CronJob, Node, Pod, ReplicaSet).
-	if k8sDumpPath != "" {
-		rtNodes, rtPlacements, vpath, count, err := parseK8sDumpInfra(k8sDumpPath)
-		if err != nil {
-			return infraProbeResult{}, err
-		}
-		dumpVirtual = vpath
-		dumpItems = count
-		placements = rtPlacements
-		nodes = fuseInfraRuntime(nodes, rtNodes)
-	}
-
-	return infraProbeResult{
-		Nodes:           nodes,
-		Placements:      placements,
-		DumpVirtualPath: dumpVirtual,
-		DumpItems:       dumpItems,
-	}, nil
-}
-
-func parseAnsibleHosts(f SourceFile) []*model.Node {
-	var doc map[string]any
-	if err := yaml.Unmarshal([]byte(f.Content), &doc); err != nil || doc == nil {
-		return nil
-	}
-	var out []*model.Node
-	seen := map[string]bool{}
-	var walk func(v any)
-	walk = func(v any) {
-		m, ok := v.(map[string]any)
-		if !ok {
-			return
-		}
-		if hostsVal, ok := m["hosts"]; ok {
-			if hm, ok := hostsVal.(map[string]any); ok {
-				for hname, hcfg := range hm {
-					if seen[hname] {
-						continue
-					}
-					seen[hname] = true
-					desc := "Ansible host " + hname
-					if cm, ok := hcfg.(map[string]any); ok {
-						if ip, ok := cm["ansible_host"].(string); ok && ip != "" {
-							desc = fmt.Sprintf("Ansible host %s (%s)", hname, ip)
-						}
-					}
-					out = append(out, &model.Node{
-						ID:          "infra-host-" + Slug(hname),
-						Layer:       "infra",
-						Label:       hname,
-						Description: desc,
-						Service:     Slug(hname),
-						Kind:        "host",
-						Zone:        "hosts",
-						SourceFiles: []string{f.Path},
-						Runtime:     &model.RuntimeInfo{Type: "host", Platform: "ansible", Source: f.Path + ":1"},
-						Identity:    &model.Identity{Name: Slug(hname), Hosts: []string{strings.ToLower(hname)}},
-						Obs:         model.Observability{Evidence: map[string]string{}},
-					})
-				}
-			}
-		}
-		for _, child := range m {
-			walk(child)
-		}
-	}
-	walk(doc)
-	return out
-}
-
-func parseComposeServices(f SourceFile) []*model.Node {
-	var doc struct {
-		Services map[string]struct {
-			Image       string `yaml:"image"`
-			Healthcheck any    `yaml:"healthcheck"`
-		} `yaml:"services"`
-	}
-	if err := yaml.Unmarshal([]byte(f.Content), &doc); err != nil || len(doc.Services) == 0 {
-		return nil
-	}
-	var out []*model.Node
-	for name, svc := range doc.Services {
-		obs := model.Observability{Evidence: map[string]string{}}
-		if svc.Healthcheck != nil {
-			obs.ReadinessProbe = true
-			obs.Evidence["readiness_probe"] = f.Path + ":1"
-		}
-		rtType := "container"
-		if datastoreImgRe.MatchString(svc.Image) {
-			rtType = "datastore"
-		}
-		out = append(out, &model.Node{
-			ID:          "infra-compose-" + Slug(name),
-			Layer:       "infra",
-			Label:       "Compose " + name,
-			Description: "Docker Compose service " + name,
-			Service:     Slug(name),
-			Kind:        "compose",
-			Zone:        "compose",
-			SourceFiles: []string{f.Path},
-			Runtime: &model.RuntimeInfo{
-				Type:       rtType,
-				Platform:   "compose",
-				Containers: []model.ContainerInfo{{Name: name, Image: svc.Image}},
-				Source:     f.Path + ":1",
-			},
-			Identity: &model.Identity{Name: Slug(name), Labels: map[string]string{"service": name}},
-			Obs:      obs,
-		})
-	}
-	return out
-}
-
-type k8sDoc struct {
+type k8sInfraDoc struct {
 	Kind     string `yaml:"kind" json:"kind"`
 	Metadata struct {
 		Name            string            `yaml:"name" json:"name"`
@@ -273,8 +38,13 @@ type k8sDoc struct {
 			Name string `yaml:"name" json:"name"`
 		} `yaml:"ownerReferences" json:"ownerReferences"`
 	} `yaml:"metadata" json:"metadata"`
+	Status struct {
+		Addresses []struct {
+			Type    string `yaml:"type" json:"type"`
+			Address string `yaml:"address" json:"address"`
+		} `yaml:"addresses" json:"addresses"`
+	} `yaml:"status" json:"status"`
 	Spec struct {
-		Replicas *int           `yaml:"replicas" json:"replicas"`
 		NodeName string         `yaml:"nodeName" json:"nodeName"`
 		Selector map[string]any `yaml:"selector" json:"selector"`
 		Template struct {
@@ -285,10 +55,17 @@ type k8sDoc struct {
 			Spec struct {
 				NodeName   string `yaml:"nodeName" json:"nodeName"`
 				Containers []struct {
-					Name           string `yaml:"name" json:"name"`
-					Image          string `yaml:"image" json:"image"`
-					ReadinessProbe any    `yaml:"readinessProbe" json:"readinessProbe"`
-					LivenessProbe  any    `yaml:"livenessProbe" json:"livenessProbe"`
+					Name  string `yaml:"name" json:"name"`
+					Image string `yaml:"image" json:"image"`
+					Ports []struct {
+						ContainerPort int `yaml:"containerPort" json:"containerPort"`
+					} `yaml:"ports" json:"ports"`
+					Env []struct {
+						Name  string `yaml:"name" json:"name"`
+						Value string `yaml:"value" json:"value"`
+					} `yaml:"env" json:"env"`
+					ReadinessProbe any `yaml:"readinessProbe" json:"readinessProbe"`
+					LivenessProbe  any `yaml:"livenessProbe" json:"livenessProbe"`
 					Resources      struct {
 						Limits map[string]any `yaml:"limits" json:"limits"`
 					} `yaml:"resources" json:"resources"`
@@ -298,85 +75,342 @@ type k8sDoc struct {
 	} `yaml:"spec" json:"spec"`
 }
 
-func parseK8sYAMLInfra(f SourceFile) []*model.Node {
-	var out []*model.Node
-	dec := yaml.NewDecoder(strings.NewReader(f.Content))
-	for {
-		var d k8sDoc
-		if err := dec.Decode(&d); err != nil {
-			break
+func probeInfra(ctx context.Context, project string, files []SourceFile, k8sDumpPath string) ([]model.Node, []PodPlacement, []AppCall, error) {
+	byID := map[string]*model.Node{}
+	var envCalls []AppCall
+	envCallSeen := map[string]bool{}
+	add := func(n model.Node) {
+		if n.RuntimeType == "host" {
+			for _, ex := range byID {
+				if ex.RuntimeType == "host" && ex.Service == n.Service {
+					if ex.IP == "" && n.IP != "" {
+						ex.IP = n.IP
+					}
+					if n.DiscoveredInRuntime {
+						ex.DiscoveredInRuntime = true
+					}
+					for _, sf := range n.SourceFiles {
+						ex.SourceFiles = appendUnique(ex.SourceFiles, sf)
+					}
+					return
+				}
+			}
 		}
-		if n := k8sDocToInfraNode(d, f.Path, false); n != nil {
-			out = append(out, n)
+		if ex, ok := byID[n.ID]; ok {
+			if ex.IP == "" && n.IP != "" {
+				ex.IP = n.IP
+			}
+			if ex.HostPlacement == "" && n.HostPlacement != "" {
+				ex.HostPlacement = n.HostPlacement
+			}
+			if n.DiscoveredInRuntime {
+				ex.DiscoveredInRuntime = true
+			}
+			for _, p := range n.Ports {
+				has := false
+				for _, ep := range ex.Ports {
+					if ep == p {
+						has = true
+						break
+					}
+				}
+				if !has {
+					ex.Ports = append(ex.Ports, p)
+				}
+			}
+			if n.Obs.OTelWired {
+				ex.Obs.OTelWired = true
+			}
+			for _, sf := range n.SourceFiles {
+				ex.SourceFiles = appendUnique(ex.SourceFiles, sf)
+			}
+			if n.Obs.ReadinessProbe {
+				ex.Obs.ReadinessProbe = true
+			}
+			if n.Obs.LivenessProbe {
+				ex.Obs.LivenessProbe = true
+			}
+			if n.Obs.ResourceLimits {
+				ex.Obs.ResourceLimits = true
+			}
+			if n.Obs.InfraMetrics {
+				ex.Obs.InfraMetrics = true
+			}
+			return
+		}
+		cp := n
+		byID[n.ID] = &cp
+	}
+
+	for _, f := range files {
+		select {
+		case <-ctx.Done():
+			return nil, nil, nil, ctx.Err()
+		default:
+		}
+		lower := strings.ToLower(f.Path)
+
+		// NixOS hosts (with IP extraction)
+		if strings.HasSuffix(lower, ".nix") {
+			hostIP := ""
+			if ipm := nixIPRe.FindStringSubmatch(f.Content); ipm != nil {
+				hostIP = ipm[1]
+			} else if ipm := nixNodeIPRe.FindStringSubmatch(f.Content); ipm != nil {
+				hostIP = ipm[1]
+			}
+			for _, ln := range strings.Split(f.Content, "\n") {
+				clean := strings.SplitN(ln, "#", 2)[0]
+				if m := nixHostRe.FindStringSubmatch(clean); m != nil {
+					host := m[1]
+					add(model.Node{
+						ID: "infra-host-" + Slug(host), Layer: "infra", Label: host,
+						Service: Slug(host), Kind: "host", Platform: "nixos", RuntimeType: "host",
+						IP: hostIP, SourceFiles: []string{f.Path},
+						Identity: &model.Identity{Name: Slug(host), Hosts: []string{strings.ToLower(host)}},
+						Obs:      model.Observability{Evidence: map[string]string{}},
+					})
+				}
+			}
+			continue
+		}
+
+		// Terraform compute/workload
+		if strings.HasSuffix(lower, ".tf") {
+			for _, m := range tfResourceRe.FindAllStringSubmatchIndex(f.Content, -1) {
+				rt := f.Content[m[2]:m[3]]
+				rn := f.Content[m[4]:m[5]]
+				rType := "workload"
+				if rt == "aws_instance" || rt == "google_compute_instance" || rt == "azurerm_linux_virtual_machine" {
+					rType = "host"
+				}
+				add(model.Node{
+					ID: fmt.Sprintf("infra-tf-%s-%s", Slug(rt), Slug(rn)), Layer: "infra", Label: rt + " " + rn,
+					Service: Slug(rn), Kind: Slug(rt), Platform: "terraform", RuntimeType: rType,
+					SourceFiles: []string{f.Path},
+					Identity:    &model.Identity{Name: Slug(rn)},
+					Obs:         model.Observability{Evidence: map[string]string{}},
+				})
+			}
+			continue
+		}
+
+		if !strings.HasSuffix(lower, ".yml") && !strings.HasSuffix(lower, ".yaml") {
+			continue
+		}
+
+		// Ansible YAML inventory
+		if ansibleNameRe.MatchString(f.Path) || ansibleHintRe.MatchString(f.Content) {
+			for _, hn := range parseAnsibleHosts(f) {
+				add(hn)
+			}
+		}
+
+		// Docker Compose
+		if strings.Contains(filepath.Base(lower), "compose") {
+			for _, cn := range parseCompose(f) {
+				add(cn)
+			}
+		}
+
+		// K8s YAML (for external iac/ monorepos, keep only project-matching workloads or o11y collectors)
+		isExternal := strings.HasPrefix(f.Path, "iac/")
+		dec := yaml.NewDecoder(strings.NewReader(f.Content))
+		for {
+			var d k8sInfraDoc
+			if err := dec.Decode(&d); err != nil {
+				break
+			}
+			if n, calls, ok := k8sInfraToNode(d, f.Path, false); ok {
+				if isExternal && !inExternalScope(project, n) {
+					continue
+				}
+				add(n)
+				for _, c := range calls {
+					key := c.From + "->" + c.Dest + ":" + c.Protocol
+					if !envCallSeen[key] {
+						envCallSeen[key] = true
+						envCalls = append(envCalls, c)
+					}
+				}
+			}
 		}
 	}
-	return out
+
+	var placements []PodPlacement
+	if k8sDumpPath != "" {
+		b, err := os.ReadFile(k8sDumpPath)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		var list struct {
+			Items []k8sInfraDoc `json:"items"`
+		}
+		if err := json.Unmarshal(b, &list); err != nil {
+			return nil, nil, nil, fmt.Errorf("parse k8s-dump: %w", err)
+		}
+		vpath := "runtime/" + filepath.Base(k8sDumpPath)
+		rsOwner := map[string]string{}
+		for _, it := range list.Items {
+			if it.Kind == "ReplicaSet" {
+				for _, ref := range it.Metadata.OwnerReferences {
+					if ref.Kind == "Deployment" && ref.Name != "" {
+						rsOwner[it.Metadata.Namespace+":"+it.Metadata.Name] = ref.Name
+					}
+				}
+			}
+		}
+		for _, it := range list.Items {
+			if it.Kind == "Pod" && it.Spec.NodeName != "" && len(it.Metadata.OwnerReferences) > 0 {
+				ref := it.Metadata.OwnerReferences[0]
+				okind := strings.ToLower(ref.Kind)
+				oname := ref.Name
+				if ref.Kind == "ReplicaSet" {
+					okind = "deployment"
+					if dep, ok := rsOwner[it.Metadata.Namespace+":"+ref.Name]; ok {
+						oname = dep
+					} else {
+						oname = rsHashSuffixRe.ReplaceAllString(ref.Name, "")
+					}
+				}
+				placements = append(placements, PodPlacement{
+					OwnerKind: okind, OwnerName: Slug(oname), Namespace: it.Metadata.Namespace,
+					NodeName: it.Spec.NodeName, Evidence: vpath + ":1",
+				})
+				continue
+			}
+			if n, calls, ok := k8sInfraToNode(it, vpath, true); ok {
+				add(n)
+				for _, c := range calls {
+					key := c.From + "->" + c.Dest + ":" + c.Protocol
+					if !envCallSeen[key] {
+						envCallSeen[key] = true
+						envCalls = append(envCalls, c)
+					}
+				}
+			}
+		}
+	}
+
+	out := make([]model.Node, 0, len(byID))
+	for _, n := range byID {
+		out = append(out, *n)
+	}
+	return out, placements, envCalls, nil
 }
 
-func k8sDocToInfraNode(d k8sDoc, sourcePath string, runtimeDump bool) *model.Node {
+func k8sInfraToNode(d k8sInfraDoc, source string, runtimeDump bool) (model.Node, []AppCall, bool) {
 	if d.Metadata.Name == "" {
-		return nil
+		return model.Node{}, nil, false
 	}
-	kind := d.Kind
-	name := d.Metadata.Name
-	ns := d.Metadata.Namespace
-
-	if kind == "Node" {
-		return &model.Node{
-			ID:                  "infra-node-" + Slug(name),
-			Layer:               "infra",
-			Label:               name,
-			Description:         "Kubernetes node " + name,
-			Service:             Slug(name),
-			Kind:                "node",
-			Zone:                "hosts",
-			SourceFiles:         []string{sourcePath},
-			DiscoveredInRuntime: runtimeDump,
-			Runtime:             &model.RuntimeInfo{Type: "host", Platform: "kubernetes", Source: sourcePath + ":1"},
-			Identity:            &model.Identity{Name: Slug(name), Labels: d.Metadata.Labels, Hosts: []string{strings.ToLower(name)}},
-			Obs:                 model.Observability{Evidence: map[string]string{}},
+	if d.Kind == "Node" {
+		nodeIP := ""
+		for _, addr := range d.Status.Addresses {
+			if addr.Type == "InternalIP" || nodeIP == "" {
+				nodeIP = addr.Address
+			}
 		}
+		return model.Node{
+			ID: "infra-node-" + Slug(d.Metadata.Name), Layer: "infra", Label: d.Metadata.Name,
+			Service: Slug(d.Metadata.Name), Kind: "node", Platform: "kubernetes", RuntimeType: "host",
+			IP: nodeIP, SourceFiles: []string{source}, DiscoveredInRuntime: runtimeDump,
+			Identity: &model.Identity{Name: Slug(d.Metadata.Name), Labels: d.Metadata.Labels, Hosts: []string{strings.ToLower(d.Metadata.Name)}},
+			Obs:      model.Observability{Evidence: map[string]string{}},
+		}, nil, true
 	}
-
-	switch kind {
-	case "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob":
+	switch d.Kind {
+	case "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "OpenTelemetryCollector":
 	default:
-		return nil
+		return model.Node{}, nil, false
 	}
 
 	obs := model.Observability{Evidence: map[string]string{}}
-	var containers []model.ContainerInfo
 	var images []string
+	var ports []int
+	var envCalls []AppCall
+	portSeen := map[int]bool{}
+	svcSlug := Slug(d.Metadata.Name)
 	for _, c := range d.Spec.Template.Spec.Containers {
-		containers = append(containers, model.ContainerInfo{Name: c.Name, Image: c.Image})
 		if c.Image != "" {
 			images = append(images, c.Image)
 		}
+		for _, p := range c.Ports {
+			if p.ContainerPort > 0 && !portSeen[p.ContainerPort] {
+				portSeen[p.ContainerPort] = true
+				ports = append(ports, p.ContainerPort)
+			}
+		}
+		for _, env := range c.Env {
+			ename := strings.ToUpper(env.Name)
+			eval := strings.TrimSpace(env.Value)
+			if ename == "OTEL_EXPORTER_OTLP_ENDPOINT" || ename == "OTEL_SERVICE_NAME" || ename == "COLLECTOR_SERVICE_ADDR" || (ename == "ENABLE_TRACING" && (eval == "1" || strings.EqualFold(eval, "true"))) {
+				obs.OTelWired = true
+				obs.Evidence["otel_wiring"] = source + ":1"
+			}
+			if eval != "" && (strings.HasSuffix(ename, "_ADDR") || strings.HasSuffix(ename, "_URL") || strings.HasSuffix(ename, "_HOST") || strings.HasSuffix(ename, "_ENDPOINT")) && !strings.Contains(ename, "COLLECTOR") && !strings.Contains(ename, "OTLP") {
+				for _, part := range strings.Split(eval, ",") {
+					part = strings.TrimSpace(part)
+					if m := envHostPortRe.FindStringSubmatch(part); m != nil {
+						host := strings.ToLower(m[1])
+						port := m[2]
+						if strings.Contains(host, ".") {
+							host = strings.SplitN(host, ".", 2)[0]
+						}
+						dest := Slug(host)
+						if dest == "" || dest == svcSlug || ignoreHostRe.MatchString(host) {
+							continue
+						}
+						proto := "grpc"
+						if strings.HasPrefix(strings.ToLower(part), "https://") {
+							proto = "https"
+						} else if strings.HasPrefix(strings.ToLower(part), "http://") {
+							proto = "http"
+						} else if port == "6379" || strings.Contains(ename, "REDIS") {
+							proto = "redis"
+						} else if port == "5432" || strings.Contains(ename, "POSTGRES") {
+							proto = "postgres"
+						}
+						tlsMode := "no"
+						if proto == "https" {
+							tlsMode = "yes"
+						}
+						envCalls = append(envCalls, AppCall{
+							From: svcSlug, Dest: dest, Protocol: proto, TLS: tlsMode,
+							TargetURL: part, Evidence: source + ":1",
+						})
+					}
+				}
+			}
+		}
 		if c.ReadinessProbe != nil {
 			obs.ReadinessProbe = true
-			obs.Evidence["readiness_probe"] = sourcePath + ":1"
+			obs.Evidence["readiness_probe"] = source + ":1"
 		}
 		if c.LivenessProbe != nil {
 			obs.LivenessProbe = true
-			obs.Evidence["liveness_probe"] = sourcePath + ":1"
+			obs.Evidence["liveness_probe"] = source + ":1"
 		}
 		if len(c.Resources.Limits) > 0 {
 			obs.ResourceLimits = true
-			obs.Evidence["resource_limits"] = sourcePath + ":1"
+			obs.Evidence["resource_limits"] = source + ":1"
+		}
+	}
+	for k := range d.Spec.Template.Metadata.Annotations {
+		if strings.HasPrefix(k, "instrumentation.opentelemetry.io/inject") {
+			obs.OTelWired = true
+			obs.Evidence["otel_wiring"] = source + ":1"
 		}
 	}
 	if d.Metadata.Annotations["prometheus.io/scrape"] == "true" || d.Spec.Template.Metadata.Annotations["prometheus.io/scrape"] == "true" {
-		obs.UseMetrics = true
-		obs.Evidence["use_metrics"] = sourcePath + ":1"
+		obs.InfraMetrics = true
+		obs.Evidence["infra_metrics"] = source + ":1"
 	}
-
+	imgJoined := strings.Join(images, " ")
 	rtType := "workload"
-	if kind == "StatefulSet" && datastoreImgRe.MatchString(strings.Join(images, " ")) {
+	if d.Kind == "OpenTelemetryCollector" || o11yCollectorRe.MatchString(d.Metadata.Name) || o11yCollectorRe.MatchString(imgJoined) {
+		rtType = "collector"
+		obs.Evidence["melt_component"] = meltComponentRole(d.Metadata.Name + " " + imgJoined)
+	} else if d.Kind == "StatefulSet" && datastoreImgRe.MatchString(imgJoined) {
 		rtType = "datastore"
-	}
-	reps := 0
-	if d.Spec.Replicas != nil {
-		reps = *d.Spec.Replicas
 	}
 	labels := map[string]string{}
 	for k, v := range d.Spec.Template.Metadata.Labels {
@@ -385,213 +419,138 @@ func k8sDocToInfraNode(d k8sDoc, sourcePath string, runtimeDump bool) *model.Nod
 	for k, v := range d.Metadata.Labels {
 		labels[k] = v
 	}
-
-	rt := &model.RuntimeInfo{
-		Type:       rtType,
-		Platform:   "kubernetes",
-		Containers: containers,
-		Replicas:   reps,
-		Source:     sourcePath + ":1",
-	}
-	if d.Spec.Template.Spec.NodeName != "" {
-		rt.Placement = &model.Placement{Label: d.Spec.Template.Spec.NodeName, Source: sourcePath + ":1"}
-	}
-
-	selectors := map[string]string{}
-	if ml, ok := d.Spec.Selector["matchLabels"].(map[string]any); ok {
-		for k, v := range ml {
-			if s, ok := v.(string); ok {
-				selectors[k] = s
-			}
-		}
-	}
-	return &model.Node{
-		ID:                  fmt.Sprintf("infra-%s-%s", strings.ToLower(kind), Slug(name)),
+	return model.Node{
+		ID:                  fmt.Sprintf("infra-%s-%s", strings.ToLower(d.Kind), Slug(d.Metadata.Name)),
 		Layer:               "infra",
-		Label:               fmt.Sprintf("%s %s", kind, name),
-		Description:         fmt.Sprintf("%s workload %s", kind, name),
-		Service:             Slug(name),
-		Kind:                strings.ToLower(kind),
-		Zone:                nsOrDefault(ns),
-		SourceFiles:         []string{sourcePath},
+		Label:               fmt.Sprintf("%s %s", d.Kind, d.Metadata.Name),
+		Service:             Slug(d.Metadata.Name),
+		Kind:                strings.ToLower(d.Kind),
+		Platform:            "kubernetes",
+		RuntimeType:         rtType,
+		Namespace:           d.Metadata.Namespace,
+		Ports:               ports,
+		HostPlacement:       d.Spec.Template.Spec.NodeName,
+		SourceFiles:         []string{source},
 		DiscoveredInRuntime: runtimeDump,
-		Runtime:             rt,
-		Identity: &model.Identity{
-			Name:      Slug(name),
-			Namespace: ns,
-			Labels:    labels,
-			Images:    images,
-			Selectors: selectors,
-		},
-		Obs: obs,
+		Identity:            &model.Identity{Name: Slug(d.Metadata.Name), Namespace: d.Metadata.Namespace, Labels: labels, Images: images},
+		Obs:                 obs,
+	}, envCalls, true
+}
+
+func meltComponentRole(s string) string {
+	low := strings.ToLower(s)
+	switch {
+	case strings.Contains(low, "otel-logs") || strings.Contains(low, "victorialogs") || strings.Contains(low, "loki") || strings.Contains(low, "fluent") || strings.Contains(low, "promtail"):
+		return "Logs"
+	case strings.Contains(low, "victoria-traces") || strings.Contains(low, "tempo") || strings.Contains(low, "jaeger"):
+		return "Traces"
+	case strings.Contains(low, "vmalert") || strings.Contains(low, "alertmanager"):
+		return "Events / Alerts"
+	case strings.Contains(low, "otel") || strings.Contains(low, "opentelemetry") || strings.Contains(low, "alloy"):
+		return "M+L+T · OTel Collector"
+	case strings.Contains(low, "victoriametrics") || strings.Contains(low, "prometheus") || strings.Contains(low, "exporter") || strings.Contains(low, "kube-state"):
+		return "Metrics"
+	case strings.Contains(low, "grafana"):
+		return "Dashboards"
+	default:
+		return "Observability"
 	}
 }
 
-func parseK8sDumpInfra(path string) ([]*model.Node, []podPlacement, string, int, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil, "", 0, fmt.Errorf("read k8s-dump %s: %w", filepath.Base(path), err)
+func inExternalScope(project string, n model.Node) bool {
+	if n.RuntimeType == "host" || n.RuntimeType == "collector" {
+		return true
 	}
-	var list struct {
-		Kind  string   `json:"kind"`
-		Items []k8sDoc `json:"items"`
+	p := Slug(project)
+	if p == "" {
+		return true
 	}
-	if err := json.Unmarshal(b, &list); err != nil {
-		return nil, nil, "", 0, fmt.Errorf("parse k8s-dump %s: %w", filepath.Base(path), err)
+	// If it comes from a small dedicated repo (e.g. infra-repo), keep it; if it's a multi-app gitops repo, scope by project/namespace.
+	if len(n.SourceFiles) > 0 && strings.Contains(n.SourceFiles[0], "infra-repo") {
+		return true
 	}
-	vpath := "runtime/" + filepath.Base(path)
+	if strings.Contains(Slug(n.Namespace), p) || strings.Contains(n.Service, p) {
+		return true
+	}
+	if n.Identity != nil {
+		for _, v := range n.Identity.Labels {
+			if strings.Contains(Slug(v), p) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
-	rsOwner := map[string]string{}
-	for _, it := range list.Items {
-		if it.Kind == "ReplicaSet" {
-			for _, ref := range it.Metadata.OwnerReferences {
-				if ref.Kind == "Deployment" && ref.Name != "" {
-					rsOwner[it.Metadata.Namespace+":"+it.Metadata.Name] = ref.Name
+func parseAnsibleHosts(f SourceFile) []model.Node {
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(f.Content), &doc); err != nil || doc == nil {
+		return nil
+	}
+	var out []model.Node
+	seen := map[string]bool{}
+	var walk func(v any)
+	walk = func(v any) {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return
+		}
+		if hm, ok := m["hosts"].(map[string]any); ok {
+			for hname, hcfg := range hm {
+				if seen[hname] {
+					continue
 				}
-			}
-		}
-	}
-
-	var nodes []*model.Node
-	var placements []podPlacement
-	for _, it := range list.Items {
-		if it.Kind == "Pod" {
-			if it.Spec.NodeName == "" || len(it.Metadata.OwnerReferences) == 0 {
-				continue
-			}
-			ref := it.Metadata.OwnerReferences[0]
-			ownerKind := strings.ToLower(ref.Kind)
-			ownerName := ref.Name
-			if ref.Kind == "ReplicaSet" {
-				ownerKind = "deployment"
-				if dep, ok := rsOwner[it.Metadata.Namespace+":"+ref.Name]; ok {
-					ownerName = dep
-				} else {
-					ownerName = rsHashSuffixRe.ReplaceAllString(ref.Name, "")
+				seen[hname] = true
+				ip := ""
+				if cm, ok := hcfg.(map[string]any); ok {
+					if ah, ok := cm["ansible_host"].(string); ok {
+						ip = ah
+					}
 				}
+				out = append(out, model.Node{
+					ID: "infra-host-" + Slug(hname), Layer: "infra", Label: hname,
+					Service: Slug(hname), Kind: "host", Platform: "ansible", RuntimeType: "host",
+					IP: ip, SourceFiles: []string{f.Path},
+					Identity: &model.Identity{Name: Slug(hname), Hosts: []string{strings.ToLower(hname)}},
+					Obs:      model.Observability{Evidence: map[string]string{}},
+				})
 			}
-			placements = append(placements, podPlacement{
-				OwnerKind: ownerKind,
-				OwnerName: Slug(ownerName),
-				Namespace: it.Metadata.Namespace,
-				NodeName:  it.Spec.NodeName,
-				Evidence:  vpath + ":1",
-			})
-			continue
 		}
-		if n := k8sDocToInfraNode(it, vpath, true); n != nil {
-			nodes = append(nodes, n)
+		for _, child := range m {
+			walk(child)
 		}
 	}
-	return nodes, placements, vpath, len(list.Items), nil
+	walk(doc)
+	return out
 }
 
-func fuseInfraRuntime(base, rt []*model.Node) []*model.Node {
-	for _, rn := range rt {
-		var ex *model.Node
-		if rn.Runtime != nil && rn.Runtime.Type == "host" {
-			for _, b := range base {
-				if b.Runtime != nil && b.Runtime.Type == "host" && b.Service == rn.Service {
-					ex = b
-					break
-				}
-			}
-		}
-		if ex == nil {
-			for _, b := range base {
-				if b.ID == rn.ID {
-					ex = b
-					break
-				}
-			}
-		}
-		if ex == nil {
-			base = append(base, rn)
-			continue
-		}
-		for _, sf := range rn.SourceFiles {
-			ex.SourceFiles = appendUnique(ex.SourceFiles, sf)
-		}
-		mergeObs(&ex.Obs, &rn.Obs)
-		if ex.Runtime == nil {
-			ex.Runtime = rn.Runtime
-		}
+func parseCompose(f SourceFile) []model.Node {
+	var doc struct {
+		Services map[string]struct {
+			Image       string `yaml:"image"`
+			Healthcheck any    `yaml:"healthcheck"`
+		} `yaml:"services"`
 	}
-	return base
-}
-
-func applyPlacements(nodes []*model.Node, placements []podPlacement) {
-	if len(placements) == 0 {
-		return
+	if err := yaml.Unmarshal([]byte(f.Content), &doc); err != nil {
+		return nil
 	}
-	hostByName := map[string]*model.Node{}
-	for _, n := range nodes {
-		if n.Runtime != nil && n.Runtime.Type == "host" {
-			hostByName[n.Service] = n
-			hostByName[strings.ToLower(n.Label)] = n
+	var out []model.Node
+	for name, svc := range doc.Services {
+		obs := model.Observability{Evidence: map[string]string{}}
+		if svc.Healthcheck != nil {
+			obs.ReadinessProbe = true
 		}
-	}
-	for _, n := range nodes {
-		var matched []podPlacement
-		ns := ""
-		if n.Identity != nil {
-			ns = n.Identity.Namespace
+		rt := "container"
+		if datastoreImgRe.MatchString(svc.Image) {
+			rt = "datastore"
 		}
-		for _, p := range placements {
-			if p.OwnerKind == n.Kind && p.OwnerName == n.Service && (p.Namespace == "" || ns == "" || p.Namespace == ns) {
-				matched = append(matched, p)
-			}
-		}
-		if len(matched) == 0 {
-			continue
-		}
-		nodeSet := map[string]bool{}
-		var hostNames []string
-		for _, p := range matched {
-			if !nodeSet[p.NodeName] {
-				nodeSet[p.NodeName] = true
-				hostNames = append(hostNames, p.NodeName)
-			}
-		}
-		sort.Strings(hostNames)
-		if n.Runtime != nil {
-			n.Runtime.Placement = &model.Placement{Label: strings.Join(hostNames, ", "), Source: matched[0].Evidence}
-		}
-		for _, hn := range hostNames {
-			if h, ok := hostByName[Slug(hn)]; ok {
-				n.RunsOn = appendUnique(n.RunsOn, h.ID)
-			} else if h, ok := hostByName[strings.ToLower(hn)]; ok {
-				n.RunsOn = appendUnique(n.RunsOn, h.ID)
-			}
-		}
+		out = append(out, model.Node{
+			ID: "infra-compose-" + Slug(name), Layer: "infra", Label: "Compose " + name,
+			Service: Slug(name), Kind: "compose", Platform: "compose", RuntimeType: rt,
+			SourceFiles: []string{f.Path},
+			Identity:    &model.Identity{Name: Slug(name)},
+			Obs:         obs,
+		})
 	}
-}
-
-func mergeObs(dst, src *model.Observability) {
-	if dst.Evidence == nil {
-		dst.Evidence = map[string]string{}
-	}
-	if src.ReadinessProbe && !dst.ReadinessProbe {
-		dst.ReadinessProbe = true
-		dst.Evidence["readiness_probe"] = src.Evidence["readiness_probe"]
-	}
-	if src.LivenessProbe && !dst.LivenessProbe {
-		dst.LivenessProbe = true
-		dst.Evidence["liveness_probe"] = src.Evidence["liveness_probe"]
-	}
-	if src.ResourceLimits && !dst.ResourceLimits {
-		dst.ResourceLimits = true
-		dst.Evidence["resource_limits"] = src.Evidence["resource_limits"]
-	}
-	if src.UseMetrics && !dst.UseMetrics {
-		dst.UseMetrics = true
-		dst.Evidence["use_metrics"] = src.Evidence["use_metrics"]
-	}
-}
-
-func nsOrDefault(ns string) string {
-	if ns == "" {
-		return "default"
-	}
-	return ns
+	return out
 }

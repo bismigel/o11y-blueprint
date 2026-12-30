@@ -1,0 +1,338 @@
+package remediate
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bismigel/o11y-blueprint/internal/graph"
+	"github.com/bismigel/o11y-blueprint/internal/model"
+	"github.com/bismigel/o11y-blueprint/internal/probes"
+	"github.com/bismigel/o11y-blueprint/internal/store"
+)
+
+type Options struct {
+	RepoPath  string
+	GapID     string
+	Model     string // optional "provider/model" override for pi
+	Store     *store.Store
+	PiBinary  string
+	Timeout   time.Duration
+	OnLog     func(line string)
+	PiRunner  func(ctx context.Context, wtDir string, gap model.Gap) (string, error)
+	PRCreator func(ctx context.Context, wtDir, branch string, gap model.Gap) (string, error)
+}
+
+type Result struct {
+	GapID          string                `json:"gap_id"`
+	Status         string                `json:"status"` // agent_in_progress | needs_human | open
+	Branch         string                `json:"branch,omitempty"`
+	PRURL          string                `json:"pr_url,omitempty"`
+	Summary        string                `json:"summary,omitempty"`
+	DiffStat       string                `json:"diff_stat,omitempty"`
+	ProofPassed    bool                  `json:"proof_passed,omitempty"`
+	Recommendation *model.Recommendation `json:"recommendation,omitempty"`
+	Output         string                `json:"output,omitempty"`
+}
+
+type piFixOutcome struct {
+	Outcome     string   `json:"outcome"` // fixed | needs_human
+	Summary     string   `json:"summary,omitempty"`
+	Files       []string `json:"files_changed,omitempty"`
+	TargetTeam  string   `json:"target_team,omitempty"`
+	Impact      string   `json:"impact,omitempty"`
+	ExactAction string   `json:"exact_action,omitempty"`
+}
+
+var jsonFenceRe = regexp.MustCompile("(?s)```json\\s*(\\{.*\\})\\s*```")
+
+// Run implements Stage 2: Agent-First, Human-Fallback Remediation.
+// 1. Creates isolated git worktree on o11y/fix-<gap_id>.
+// 2. Runs local `pi` with /skill:o11y-fix-gap.
+// 3. If outcome == needs_human: aborts without pushing, cleans worktree, records Recommendation.
+// 4. If outcome == fixed: runs deterministic proof re-scan, opens Draft PR, sets agent_in_progress + pr_url.
+func Run(ctx context.Context, opts Options) (*Result, error) {
+	if opts.Store == nil {
+		return nil, errors.New("store is required")
+	}
+	gap, err := opts.Store.GetGap(ctx, opts.GapID)
+	if err != nil {
+		return nil, err
+	}
+	repoPath := opts.RepoPath
+	if repoPath == "" {
+		repoPath, _ = opts.Store.GetMeta(ctx, "repo_path")
+	}
+	if repoPath == "" {
+		repoPath = "."
+	}
+	repoAbs, err := filepath.Abs(repoPath)
+	if err != nil {
+		return nil, err
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 3 * time.Minute
+	}
+	tctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	branch := "o11y/fix-" + probes.Slug(gap.ID)
+	wtDir, err := os.MkdirTemp("", "o11y-fix-*")
+	if err != nil {
+		return nil, err
+	}
+	_ = os.RemoveAll(wtDir)
+
+	emit := func(line string) {
+		if opts.OnLog != nil && strings.TrimSpace(line) != "" {
+			opts.OnLog(line)
+		}
+	}
+	emit("Creating isolated git worktree on branch " + branch + "...")
+	if out, err := runGit(tctx, repoAbs, "worktree", "add", "-B", branch, wtDir, "HEAD"); err != nil {
+		return nil, fmt.Errorf("git worktree add: %w (%s)", err, strings.TrimSpace(out))
+	}
+	defer func() {
+		cleanCtx, cancelClean := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancelClean()
+		_, _ = runGit(cleanCtx, repoAbs, "worktree", "remove", "--force", wtDir)
+		_ = os.RemoveAll(wtDir)
+	}()
+
+	emit("Running pi (/skill:o11y-fix-gap) on " + gap.TargetID + "...")
+	var rawOut string
+	if opts.PiRunner != nil {
+		rawOut, err = opts.PiRunner(tctx, wtDir, *gap)
+	} else {
+		rawOut, err = defaultPiRunner(tctx, opts.PiBinary, opts.Model, wtDir, *gap, emit)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("pi remediation failed: %w", err)
+	}
+
+	outcome := parseOutcome(rawOut)
+
+	// Path B: Automatic Human Fallback (needs_human) — abort without pushing.
+	if outcome.Outcome == "needs_human" {
+		rec := model.Recommendation{
+			TargetTeam:  nonEmpty(outcome.TargetTeam, defaultTeamForLayer(gap.Layer)),
+			Impact:      nonEmpty(outcome.Impact, fmt.Sprintf("Gap %s affects %s (%s)", gap.ID, gap.TargetID, gap.Title)),
+			ExactAction: nonEmpty(outcome.ExactAction, "Apply infrastructure/network observability configuration outside this repository."),
+		}
+		if _, err := opts.Store.SetNeedsHuman(ctx, gap.ID, rec); err != nil {
+			return nil, err
+		}
+		return &Result{
+			GapID:          gap.ID,
+			Status:         model.StatusNeedsHuman,
+			Recommendation: &rec,
+			Output:         rawOut,
+		}, nil
+	}
+
+	// Path A: Deterministic proof check — re-scan worktree to verify gap disappeared.
+	rawDisc, err := probes.Run(tctx, probes.Options{RepoPath: wtDir})
+	if err != nil {
+		return nil, fmt.Errorf("proof re-scan failed: %w", err)
+	}
+	bp := graph.Build(rawDisc)
+	stillPresent := false
+	for _, g := range bp.Gaps {
+		if g.ID == gap.ID && g.Status == model.StatusOpen {
+			stillPresent = true
+			break
+		}
+	}
+	if stillPresent {
+		// Agent tried to fix in-repo but proof gate still sees the gap -> fall back to needs_human.
+		rec := model.Recommendation{
+			TargetTeam:  defaultTeamForLayer(gap.Layer),
+			Impact:      fmt.Sprintf("Automated fix attempt did not resolve %s (%s)", gap.ID, gap.Title),
+			ExactAction: fmt.Sprintf("Inspect %s and manually implement: %s", nonEmpty(gap.EvidenceFile, gap.TargetID), gap.Title),
+		}
+		_, _ = opts.Store.SetNeedsHuman(ctx, gap.ID, rec)
+		return &Result{
+			GapID:          gap.ID,
+			Status:         model.StatusNeedsHuman,
+			Branch:         branch,
+			ProofPassed:    false,
+			Recommendation: &rec,
+			Output:         rawOut,
+		}, nil
+	}
+
+	// Proof check passed -> capture diff stat, open Draft PR, and set agent_in_progress.
+	diffStat, _ := runGit(tctx, wtDir, "diff", "--stat")
+	if strings.TrimSpace(diffStat) == "" {
+		diffStat, _ = runGit(tctx, wtDir, "status", "--short")
+	}
+	creator := opts.PRCreator
+	if creator == nil {
+		creator = defaultPRCreator
+	}
+	prURL, err := creator(tctx, wtDir, branch, *gap)
+	if err != nil {
+		return nil, fmt.Errorf("open draft PR: %w", err)
+	}
+	if _, err := opts.Store.SetAgentInProgress(ctx, gap.ID, prURL); err != nil {
+		return nil, err
+	}
+	return &Result{
+		GapID:       gap.ID,
+		Status:      model.StatusAgentInProgress,
+		Branch:      branch,
+		PRURL:       prURL,
+		Summary:     outcome.Summary,
+		DiffStat:    strings.TrimSpace(diffStat),
+		ProofPassed: true,
+		Output:      rawOut,
+	}, nil
+}
+
+func defaultPiRunner(ctx context.Context, piBinary, modelSpec, wtDir string, gap model.Gap, onLog func(string)) (string, error) {
+	if piBinary == "" {
+		piBinary = "pi"
+	}
+	gapJSON, _ := json.Marshal(gap)
+	prompt := fmt.Sprintf("/skill:o11y-fix-gap Fix gap %s (%s) on %s (evidence: %s). Return the fenced JSON outcome.",
+		gap.ID, gap.Title, gap.TargetID, gap.EvidenceFile)
+	args := []string{"--no-session"}
+	if modelSpec = strings.TrimSpace(modelSpec); modelSpec != "" {
+		if i := strings.IndexByte(modelSpec, '/'); i > 0 {
+			args = append(args, "--provider", modelSpec[:i], "--model", modelSpec[i+1:])
+		} else {
+			args = append(args, "--model", modelSpec)
+		}
+	}
+	args = append(args, "-p", prompt)
+	cmd := exec.CommandContext(ctx, piBinary, args...)
+	cmd.Dir = wtDir
+	cmd.Env = append(os.Environ(),
+		"O11Y_GAP_ID="+gap.ID,
+		"O11Y_GAP_CONTEXT="+string(gapJSON),
+	)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	var buf strings.Builder
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	readPipe := func(r io.Reader) {
+		defer wg.Done()
+		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			mu.Lock()
+			buf.WriteString(line)
+			buf.WriteByte('\n')
+			mu.Unlock()
+			if onLog != nil {
+				onLog(line)
+			}
+		}
+	}
+	wg.Add(2)
+	go readPipe(stdout)
+	go readPipe(stderr)
+	wg.Wait()
+	err = cmd.Wait()
+	return buf.String(), err
+}
+
+func defaultPRCreator(ctx context.Context, wtDir, branch string, gap model.Gap) (string, error) {
+	statusOut, err := runGit(ctx, wtDir, "status", "--porcelain")
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(statusOut) == "" {
+		return "", fmt.Errorf("agent made no file changes in worktree for %s", gap.ID)
+	}
+	if _, err := runGit(ctx, wtDir, "add", "-A"); err != nil {
+		return "", err
+	}
+	if out, err := runGit(ctx, wtDir, "commit", "-m", fmt.Sprintf("o11y: fix %s", gap.ID)); err != nil {
+		return "", fmt.Errorf("git commit: %w (%s)", err, strings.TrimSpace(out))
+	}
+	remoteURL, _ := runGit(ctx, wtDir, "remote", "get-url", "origin")
+	if !strings.Contains(remoteURL, "github.com") {
+		// Non-GitHub remote (e.g. local Forgejo): keep the committed local branch ready for review/push.
+		return "branch:" + branch, nil
+	}
+	if out, err := runGit(ctx, wtDir, "push", "-u", "origin", branch); err != nil {
+		return "", fmt.Errorf("git push: %w (%s)", err, strings.TrimSpace(out))
+	}
+	cmd := exec.CommandContext(ctx, "gh", "pr", "create", "--draft",
+		"--title", fmt.Sprintf("o11y: %s (%s)", gap.Title, gap.TargetID),
+		"--body", fmt.Sprintf("Automated fix for `%s` verified by o11y-blueprint proof check.", gap.ID),
+		"--head", branch,
+	)
+	cmd.Dir = wtDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("gh pr create: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func parseOutcome(raw string) piFixOutcome {
+	var out piFixOutcome
+	if m := jsonFenceRe.FindStringSubmatch(raw); len(m) == 2 {
+		if json.Unmarshal([]byte(m[1]), &out) == nil && out.Outcome != "" {
+			return out
+		}
+	}
+	start := strings.LastIndex(raw, "{")
+	end := strings.LastIndex(raw, "}")
+	if start >= 0 && end > start {
+		_ = json.Unmarshal([]byte(raw[start:end+1]), &out)
+	}
+	if out.Outcome == "" {
+		out.Outcome = "fixed"
+	}
+	return out
+}
+
+func defaultTeamForLayer(layer string) string {
+	switch layer {
+	case "network":
+		return "Network"
+	case "infra":
+		return "Platform"
+	default:
+		return "App Owner"
+	}
+}
+
+func nonEmpty(v, fallback string) string {
+	if strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return fallback
+}
+
+func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}

@@ -12,11 +12,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-type networkProbeResult struct {
-	Nodes []*model.Node
-	Edges []*model.Edge
-}
-
 type k8sNetDoc struct {
 	Kind     string `yaml:"kind" json:"kind"`
 	Metadata struct {
@@ -29,6 +24,9 @@ type k8sNetDoc struct {
 		PodSelector struct {
 			MatchLabels map[string]string `yaml:"matchLabels" json:"matchLabels"`
 		} `yaml:"podSelector" json:"podSelector"`
+		Ports []struct {
+			Port int `yaml:"port" json:"port"`
+		} `yaml:"ports" json:"ports"`
 		TLS   []any `yaml:"tls" json:"tls"`
 		Rules []struct {
 			Host string `yaml:"host" json:"host"`
@@ -45,35 +43,40 @@ type k8sNetDoc struct {
 	} `yaml:"spec" json:"spec"`
 }
 
-func probeNetwork(ctx context.Context, files []SourceFile, k8sDumpPath string) (networkProbeResult, error) {
+func probeNetwork(ctx context.Context, project string, files []SourceFile, k8sDumpPath string) ([]model.Node, []model.Edge, error) {
 	byID := map[string]*model.Node{}
-	add := func(n *model.Node) {
+	add := func(n model.Node) {
 		if ex, ok := byID[n.ID]; ok {
 			for _, sf := range n.SourceFiles {
 				ex.SourceFiles = appendUnique(ex.SourceFiles, sf)
 			}
 			return
 		}
-		byID[n.ID] = n
+		cp := n
+		byID[n.ID] = &cp
 	}
 
 	for _, f := range files {
 		select {
 		case <-ctx.Done():
-			return networkProbeResult{}, ctx.Err()
+			return nil, nil, ctx.Err()
 		default:
 		}
 		lower := strings.ToLower(f.Path)
 		if !strings.HasSuffix(lower, ".yml") && !strings.HasSuffix(lower, ".yaml") {
 			continue
 		}
+		isExternal := strings.HasPrefix(f.Path, "iac/")
 		dec := yaml.NewDecoder(strings.NewReader(f.Content))
 		for {
 			var d k8sNetDoc
 			if err := dec.Decode(&d); err != nil {
 				break
 			}
-			if n := k8sNetDocToNode(d, f.Path, false); n != nil {
+			if n, ok := k8sNetToNode(d, f.Path, false); ok {
+				if isExternal && !inExternalScope(project, n) {
+					continue
+				}
 				add(n)
 			}
 		}
@@ -82,33 +85,33 @@ func probeNetwork(ctx context.Context, files []SourceFile, k8sDumpPath string) (
 	if k8sDumpPath != "" {
 		b, err := os.ReadFile(k8sDumpPath)
 		if err != nil {
-			return networkProbeResult{}, err
+			return nil, nil, err
 		}
 		var list struct {
 			Items []k8sNetDoc `json:"items"`
 		}
 		if err := json.Unmarshal(b, &list); err != nil {
-			return networkProbeResult{}, err
+			return nil, nil, err
 		}
 		vpath := "runtime/" + filepath.Base(k8sDumpPath)
 		for _, it := range list.Items {
-			if n := k8sNetDocToNode(it, vpath, true); n != nil {
+			if n, ok := k8sNetToNode(it, vpath, true); ok {
 				add(n)
 			}
 		}
 	}
 
-	nodes := make([]*model.Node, 0, len(byID))
-	svcByName := map[string]*model.Node{}
+	nodes := make([]model.Node, 0, len(byID))
+	svcByName := map[string]model.Node{}
 	for _, n := range byID {
-		nodes = append(nodes, n)
+		nodes = append(nodes, *n)
 		if n.Kind == "service" {
-			svcByName[n.Service] = n
+			svcByName[n.Service] = *n
 		}
 	}
 
-	var edges []*model.Edge
-	edgeSeen := map[string]bool{}
+	var edges []model.Edge
+	seen := map[string]bool{}
 	for _, n := range nodes {
 		if n.Kind == "ingress" && n.Identity != nil {
 			for _, backend := range n.Identity.Backends {
@@ -117,47 +120,47 @@ func probeNetwork(ctx context.Context, files []SourceFile, k8sDumpPath string) (
 					continue
 				}
 				eid := fmt.Sprintf("edge-%s-%s-http", Slug(n.ID), Slug(svc.ID))
-				if edgeSeen[eid] {
+				if seen[eid] {
 					continue
 				}
-				edgeSeen[eid] = true
-				tls := "unknown"
-				if n.Obs.TLSExpiryAlert || (n.Obs.Evidence != nil && n.Obs.Evidence["tls"] != "") {
+				seen[eid] = true
+				tls := "no"
+				if n.Obs.TLSVisibility {
 					tls = "yes"
+				}
+				targetURL := ""
+				if len(n.Identity.Hosts) > 0 {
+					scheme := "http"
+					if tls == "yes" {
+						scheme = "https"
+					}
+					targetURL = scheme + "://" + n.Identity.Hosts[0]
 				}
 				ev := ""
 				if len(n.SourceFiles) > 0 {
 					ev = n.SourceFiles[0] + ":1"
 				}
-				edges = append(edges, &model.Edge{
-					ID:       eid,
-					Layer:    "network",
-					From:     n.ID,
-					To:       svc.ID,
-					Protocol: "http",
-					Relation: "routes_to",
-					TLS:      tls,
-					Evidence: map[string]string{"link": ev},
-					Obs:      model.Observability{Evidence: map[string]string{}},
+				edges = append(edges, model.Edge{
+					ID: eid, Layer: "network", From: n.ID, To: svc.ID,
+					Protocol: "http", Relation: "routes_to", TLS: tls, TargetURL: targetURL, Evidence: ev,
+					Obs: model.Observability{Evidence: map[string]string{}},
 				})
 			}
 		}
 	}
-
-	return networkProbeResult{Nodes: nodes, Edges: edges}, nil
+	return nodes, edges, nil
 }
 
-func k8sNetDocToNode(d k8sNetDoc, sourcePath string, runtimeDump bool) *model.Node {
+func k8sNetToNode(d k8sNetDoc, source string, runtimeDump bool) (model.Node, bool) {
 	if d.Metadata.Name == "" {
-		return nil
+		return model.Node{}, false
 	}
 	switch d.Kind {
 	case "Service", "Ingress", "NetworkPolicy", "Gateway", "HTTPRoute":
 	default:
-		return nil
+		return model.Node{}, false
 	}
 	kind := strings.ToLower(d.Kind)
-	name := d.Metadata.Name
 	var hosts, backends []string
 	for _, r := range d.Spec.Rules {
 		if r.Host != "" {
@@ -180,26 +183,24 @@ func k8sNetDocToNode(d k8sNetDoc, sourcePath string, runtimeDump bool) *model.No
 	}
 	obs := model.Observability{Evidence: map[string]string{}}
 	if len(d.Spec.TLS) > 0 {
-		obs.Evidence["tls"] = sourcePath + ":1"
+		obs.TLSVisibility = true
+		obs.Evidence["tls"] = source + ":1"
 	}
-	return &model.Node{
-		ID:                  fmt.Sprintf("net-%s-%s", kind, Slug(name)),
-		Layer:               "network",
-		Label:               fmt.Sprintf("%s %s", d.Kind, name),
-		Description:         fmt.Sprintf("%s %s", d.Kind, name),
-		Service:             Slug(name),
-		Kind:                kind,
-		Zone:                nsOrDefault(d.Metadata.Namespace),
-		SourceFiles:         []string{sourcePath},
-		DiscoveredInRuntime: runtimeDump,
+	var ports []int
+	for _, p := range d.Spec.Ports {
+		if p.Port > 0 {
+			ports = append(ports, p.Port)
+		}
+	}
+	return model.Node{
+		ID: fmt.Sprintf("net-%s-%s", kind, Slug(d.Metadata.Name)), Layer: "network",
+		Label: fmt.Sprintf("%s %s", d.Kind, d.Metadata.Name), Service: Slug(d.Metadata.Name),
+		Kind: kind, Platform: "kubernetes", Namespace: d.Metadata.Namespace, Ports: ports,
+		SourceFiles: []string{source}, DiscoveredInRuntime: runtimeDump,
 		Identity: &model.Identity{
-			Name:      Slug(name),
-			Namespace: d.Metadata.Namespace,
-			Labels:    d.Metadata.Labels,
-			Hosts:     hosts,
-			Selectors: selectors,
-			Backends:  backends,
+			Name: Slug(d.Metadata.Name), Namespace: d.Metadata.Namespace,
+			Labels: d.Metadata.Labels, Selectors: selectors, Hosts: hosts, Backends: backends,
 		},
 		Obs: obs,
-	}
+	}, true
 }
