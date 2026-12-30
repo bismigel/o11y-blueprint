@@ -630,20 +630,12 @@ func GetGapDiff(ctx context.Context, repoDirs []string, gap model.Gap) (*GapDiff
 		return nil, fmt.Errorf("branch %q not found in attached repositories", branch)
 	}
 
-	// Pick base ref: prefer main, master, then HEAD.
-	base := "HEAD"
-	for _, cand := range []string{"main", "master", "origin/main", "origin/master"} {
-		if _, err := runGit(ctx, repoDir, "rev-parse", "--verify", cand); err == nil {
-			base = cand
-			break
-		}
-	}
-
-	diffRange := base + "..." + ref
+	// Worktrees are created from HEAD, so prefer HEAD...ref first to isolate the agent's fix commits.
+	diffRange := "HEAD..." + ref
 	diffPatch, _ := runGit(ctx, repoDir, "diff", "--no-color", diffRange)
 	diffStat, _ := runGit(ctx, repoDir, "diff", "--stat", diffRange)
 	if strings.TrimSpace(diffPatch) == "" {
-		// Fallback if branch is already merged into base: show the tip commit itself.
+		// Fallback if branch is already merged into HEAD: show the tip commit itself.
 		diffPatch, _ = runGit(ctx, repoDir, "show", "--no-color", "--format=", ref)
 		diffStat, _ = runGit(ctx, repoDir, "show", "--stat", "--format=", ref)
 	}
