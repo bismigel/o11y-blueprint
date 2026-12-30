@@ -102,6 +102,60 @@ func TestStrictValidationLifecycleAndValidatedScore(t *testing.T) {
 	}
 }
 
+func TestVerifyNetworkPromSnapshot(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "workspace.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Network gaps target edges, not nodes.
+	bp := &model.Blueprint{
+		Project: "net-verify",
+		Nodes: []model.Node{
+			{ID: "app:app", Layer: "app", Service: "app", Kind: "service"},
+			{ID: "network:ingress-nginx", Layer: "network", Service: "ingress-nginx", Kind: "ingress", Namespace: "ingress-nginx"},
+		},
+		Edges: []model.Edge{
+			{ID: "network:edge-dns", Layer: "network", From: "app:app", To: "network:ingress-nginx", Protocol: "udp", Relation: "routes_to"},
+			{ID: "network:edge-lat", Layer: "network", From: "app:app", To: "network:ingress-nginx", Protocol: "http", Relation: "routes_to"},
+		},
+		Gaps: []model.Gap{
+			{ID: "network:edge-dns:dns_visibility", Layer: "network", TargetID: "network:edge-dns", RuleID: "dns_visibility", Severity: "medium", Title: "Monitor DNS resolution for network hop", Status: model.StatusOpen},
+			{ID: "network:edge-lat:latency_metrics", Layer: "network", TargetID: "network:edge-lat", RuleID: "latency_metrics", Severity: "critical", Title: "Measure network hop latency", Status: model.StatusOpen},
+		},
+	}
+	if err := st.SaveDiscovery(ctx, bp); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := filepath.Join(t.TempDir(), "prom-targets.json")
+	_ = os.WriteFile(snap, []byte(`[
+		{"labels":{"job":"coredns","namespace":"kube-system","__meta_kubernetes_pod_name":"coredns-abc123"},"health":"up"},
+		{"labels":{"job":"ingress-nginx","namespace":"ingress-nginx","app":"ingress-nginx"},"health":"up"}
+	]`), 0o644)
+
+	res, err := verify.Run(ctx, verify.Options{
+		Store:       st,
+		All:         true,
+		PromTargets: []string{snap},
+	})
+	if err != nil {
+		t.Fatalf("verify.Run: %v", err)
+	}
+	for _, id := range []string{"network:edge-dns:dns_visibility", "network:edge-lat:latency_metrics"} {
+		g, err := st.GetGap(ctx, id)
+		if err != nil {
+			t.Fatalf("GetGap %s: %v", id, err)
+		}
+		if g.Status != model.StatusResolved || g.Receipt == nil ||
+			g.Receipt.Method != "prom-snapshot" || g.Receipt.Status != "pass" {
+			t.Fatalf("expected %s resolved via prom-snapshot pass receipt, got status=%s receipt=%+v (run=%+v)", id, g.Status, g.Receipt, res)
+		}
+	}
+}
+
 func TestSyncRuntimeReadOnlyK8sProxy(t *testing.T) {
 	dir := t.TempDir()
 	var calls []string

@@ -76,6 +76,9 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	if repoPath == "" {
 		repoPath = "."
 	}
+	if opts.RepoPath == "" || strings.HasPrefix(gap.EvidenceFile, "iac/") {
+		repoPath = resolveTargetRepo(ctx, opts.Store, repoPath, *gap)
+	}
 	repoAbs, err := filepath.Abs(repoPath)
 	if err != nil {
 		return nil, err
@@ -198,6 +201,75 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		ProofPassed: true,
 		Output:      rawOut,
 	}, nil
+}
+
+// resolveTargetRepo picks the git repository whose worktree should carry the fix
+// for gap. Infra/network gaps whose evidence lives in an attached gitops/infra
+// repository (e.g. iac/<repo>/...) are remediated there instead of the primary
+// app repo. Falls back to defaultRepo when no attached source resolves to a git
+// repository root.
+func resolveTargetRepo(ctx context.Context, st *store.Store, defaultRepo string, gap model.Gap) string {
+	if st == nil {
+		return defaultRepo
+	}
+	if gap.Layer != "infra" && gap.Layer != "network" && !strings.HasPrefix(gap.EvidenceFile, "iac/") {
+		return defaultRepo
+	}
+	active, err := st.ActiveProject(ctx)
+	if err != nil || active == nil {
+		return defaultRepo
+	}
+	var candidates []model.ProjectSource
+	for _, src := range active.Sources {
+		if src.Role == "gitops" || src.Role == "infra" {
+			candidates = append(candidates, src)
+		}
+	}
+	if len(candidates) == 0 {
+		return defaultRepo
+	}
+	// Prefer a source whose directory base name matches the second path segment
+	// of the evidence file (iac/<base>/...).
+	want := ""
+	if parts := strings.Split(gap.EvidenceFile, "/"); len(parts) >= 2 {
+		want = parts[1]
+	}
+	ordered := candidates
+	if want != "" {
+		var preferred, rest []model.ProjectSource
+		for _, src := range candidates {
+			if filepath.Base(src.Path) == want {
+				preferred = append(preferred, src)
+			} else {
+				rest = append(rest, src)
+			}
+		}
+		ordered = append(preferred, rest...)
+	}
+	for _, src := range ordered {
+		if root, ok := gitRepoRoot(ctx, src.Path); ok {
+			return root
+		}
+	}
+	return defaultRepo
+}
+
+// gitRepoRoot resolves path (a directory, or a file inside the repo) to the git
+// repository root containing it.
+func gitRepoRoot(ctx context.Context, path string) (string, bool) {
+	dir := path
+	if info, err := os.Stat(path); err == nil && !info.IsDir() {
+		dir = filepath.Dir(path)
+	}
+	out, err := runGit(ctx, dir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", false
+	}
+	root := strings.TrimSpace(out)
+	if root == "" {
+		return "", false
+	}
+	return root, true
 }
 
 func defaultPiRunner(ctx context.Context, piBinary, modelSpec, wtDir string, gap model.Gap, onLog func(string)) (string, error) {

@@ -124,18 +124,34 @@ func evaluateGap(
 	}
 
 	// 2. Prometheus snapshot verification for metrics/scrape gaps.
-	if len(promTargets) > 0 && hasNode && (g.RuleID == "red_metrics" || g.RuleID == "infra_metrics" || g.RuleID == "latency_metrics" || g.RuleID == "reachability_metrics") {
-		matched, up, targetDesc := matchProm(node, promTargets)
+	networkPromRule := g.RuleID == "latency_metrics" || g.RuleID == "reachability_metrics" ||
+		g.RuleID == "error_metrics" || g.RuleID == "dns_visibility"
+	promRule := g.RuleID == "red_metrics" || g.RuleID == "infra_metrics" || networkPromRule
+	if len(promTargets) > 0 && promRule && (hasNode || (g.Layer == "network" && networkPromRule)) {
+		var matched, up bool
+		var targetDesc string
+		if hasNode {
+			matched, up, targetDesc = matchNetworkProm(g.RuleID, node, promTargets)
+		} else {
+			// Network gaps target edges, not nodes; match on infrastructure keywords only.
+			matched, up, targetDesc = matchNetworkProm(g.RuleID, model.Node{}, promTargets)
+		}
 		if matched {
+			target := g.TargetID
+			subject := g.TargetID
+			if hasNode {
+				target = node.ID
+				subject = node.Service
+			}
 			status := "fail"
-			ev := fmt.Sprintf("Prometheus/VictoriaMetrics target %s reports health=down for %s", targetDesc, node.Service)
+			ev := fmt.Sprintf("Prometheus/VictoriaMetrics target %s reports health=down for %s", targetDesc, subject)
 			if up {
 				status = "pass"
-				ev = fmt.Sprintf("Prometheus/VictoriaMetrics target %s reports health=up for %s", targetDesc, node.Service)
+				ev = fmt.Sprintf("Prometheus/VictoriaMetrics target %s reports health=up for %s", targetDesc, subject)
 			}
 			return model.Receipt{
 				GapID: g.ID, Method: "prom-snapshot", CheckedAt: now,
-				Target: node.ID, Status: status, EvidenceOutput: ev,
+				Target: target, Status: status, EvidenceOutput: ev,
 			}, true
 		}
 	}
@@ -213,8 +229,13 @@ func evaluateGap(
 	}
 
 	// 4. Read-only live Prometheus/VictoriaMetrics query if PromURL is configured.
-	if opts.PromURL != "" && (g.RuleID == "red_metrics" || g.RuleID == "infra_metrics") && hasNode {
-		return checkPromLive(ctx, g.ID, opts.PromURL, node, now), true
+	if opts.PromURL != "" {
+		if (g.RuleID == "red_metrics" || g.RuleID == "infra_metrics") && hasNode {
+			return checkPromLive(ctx, g.ID, opts.PromURL, node, now), true
+		}
+		if g.Layer == "network" && networkPromRule {
+			return checkPromLiveNetwork(ctx, g.ID, opts.PromURL, g.RuleID, g.TargetID, now), true
+		}
 	}
 
 	// 5. Read-only live VictoriaLogs query for log_correlation gaps.
@@ -338,6 +359,65 @@ func matchProm(n model.Node, targets []promTarget) (matched bool, up bool, desc 
 			if t.Health == "up" {
 				up = true
 			}
+		}
+	}
+	return matched, up, desc
+}
+
+// matchNetworkProm resolves network-layer gaps (dns_visibility, latency_metrics,
+// reachability_metrics, error_metrics) against Prometheus/VictoriaMetrics targets.
+// It first tries the node-scoped matchProm; when that misses (network gaps usually
+// target edges, not nodes) it falls back to matching well-known network
+// infrastructure targets by keyword.
+func matchNetworkProm(ruleID string, n model.Node, targets []promTarget) (matched, up bool, desc string) {
+	if n.Service != "" {
+		if matched, up, desc = matchProm(n, targets); matched {
+			return matched, up, desc
+		}
+	}
+	var keywords []string
+	switch ruleID {
+	case "dns_visibility":
+		keywords = []string{"coredns", "kube-dns"}
+	case "latency_metrics", "reachability_metrics", "error_metrics":
+		keywords = []string{"blackbox", "ingress-nginx", "nginx-ingress", "cilium", "traefik", "envoy"}
+	default:
+		return false, false, ""
+	}
+	for _, t := range targets {
+		if t.Dropped {
+			continue
+		}
+		L := t.Labels
+		hit := false
+		for _, field := range []string{"job", "service", "app", "__meta_kubernetes_pod_name"} {
+			v := strings.ToLower(L[field])
+			for _, kw := range keywords {
+				if strings.Contains(v, kw) {
+					hit = true
+					break
+				}
+			}
+			if hit {
+				break
+			}
+		}
+		if !hit {
+			continue
+		}
+		matched = true
+		d := L["job"]
+		if d == "" {
+			d = L["instance"]
+		}
+		if d == "" {
+			d = L["__address__"]
+		}
+		if desc == "" || t.Health == "up" {
+			desc = d
+		}
+		if t.Health == "up" {
+			up = true
 		}
 	}
 	return matched, up, desc
@@ -510,14 +590,30 @@ func checkPromLive(ctx context.Context, gapID, promURL string, n model.Node, now
 	} else {
 		promQL = fmt.Sprintf(`up{service="%s"}`, n.Service)
 	}
+	return runPromLiveQuery(ctx, gapID, promURL, promQL, n.Service, now)
+}
 
+// networkPromQL returns the read-only PromQL used to verify network-layer gaps
+// against well-known network infrastructure scrape targets.
+func networkPromQL(ruleID string) string {
+	if ruleID == "dns_visibility" {
+		return `up{job=~".*(coredns|kube-dns).*"}`
+	}
+	return `up{job=~".*(blackbox|ingress|nginx|cilium|traefik).*"}`
+}
+
+func checkPromLiveNetwork(ctx context.Context, gapID, promURL, ruleID, target, now string) model.Receipt {
+	return runPromLiveQuery(ctx, gapID, promURL, networkPromQL(ruleID), target, now)
+}
+
+func runPromLiveQuery(ctx context.Context, gapID, promURL, promQL, target, now string) model.Receipt {
 	var body []byte
 	var statusCode int
 	if _, _, _, isK8s := parseK8sProxyURL(promURL); isK8s {
 		var err error
 		body, err = queryPromK8sProxy(ctx, promURL, promQL)
 		if err != nil {
-			return model.Receipt{GapID: gapID, Method: "prom-live", CheckedAt: now, Target: n.Service, Status: "fail", EvidenceOutput: err.Error()}
+			return model.Receipt{GapID: gapID, Method: "prom-live", CheckedAt: now, Target: target, Status: "fail", EvidenceOutput: err.Error()}
 		}
 		statusCode = 200
 	} else {
@@ -543,12 +639,12 @@ func checkPromLive(ctx context.Context, gapID, promURL string, n model.Node, now
 		_ = json.NewDecoder(resp.Body).Decode(&parsed)
 		if statusCode == 200 && parsed.Status == "success" && len(parsed.Data.Result) > 0 {
 			return model.Receipt{
-				GapID: gapID, Method: "prom-live", CheckedAt: now, Target: n.Service,
+				GapID: gapID, Method: "prom-live", CheckedAt: now, Target: target,
 				Status: "pass", EvidenceOutput: fmt.Sprintf("PromQL %s returned %d active series", promQL, len(parsed.Data.Result)),
 			}
 		}
 		return model.Receipt{
-			GapID: gapID, Method: "prom-live", CheckedAt: now, Target: n.Service,
+			GapID: gapID, Method: "prom-live", CheckedAt: now, Target: target,
 			Status: "fail", EvidenceOutput: fmt.Sprintf("PromQL %s returned 0 series (HTTP %d)", promQL, statusCode),
 		}
 	}
@@ -562,12 +658,12 @@ func checkPromLive(ctx context.Context, gapID, promURL string, n model.Node, now
 	_ = json.Unmarshal(body, &parsed)
 	if statusCode == 200 && parsed.Status == "success" && len(parsed.Data.Result) > 0 {
 		return model.Receipt{
-			GapID: gapID, Method: "prom-live", CheckedAt: now, Target: n.Service,
+			GapID: gapID, Method: "prom-live", CheckedAt: now, Target: target,
 			Status: "pass", EvidenceOutput: fmt.Sprintf("PromQL %s returned %d active series", promQL, len(parsed.Data.Result)),
 		}
 	}
 	return model.Receipt{
-		GapID: gapID, Method: "prom-live", CheckedAt: now, Target: n.Service,
+		GapID: gapID, Method: "prom-live", CheckedAt: now, Target: target,
 		Status: "fail", EvidenceOutput: fmt.Sprintf("PromQL %s returned 0 series", promQL),
 	}
 }

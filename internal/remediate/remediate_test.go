@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bismigel/o11y-blueprint/internal/graph"
@@ -14,9 +15,11 @@ import (
 	"github.com/bismigel/o11y-blueprint/internal/store"
 )
 
-func initTempRepo(t *testing.T) string {
+func initTempRepoAt(t *testing.T, repo string) string {
 	t.Helper()
-	repo := t.TempDir()
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	_ = os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\nimport \"net/http\"\nfunc main(){ http.ListenAndServe(\":8080\", nil) }\n"), 0o644)
 	run := func(args ...string) {
 		cmd := exec.Command("git", args...)
@@ -30,6 +33,120 @@ func initTempRepo(t *testing.T) string {
 	run("add", "-A")
 	run("commit", "-m", "init")
 	return repo
+}
+
+func initTempRepo(t *testing.T) string {
+	t.Helper()
+	return initTempRepoAt(t, t.TempDir())
+}
+
+func gitCommonDir(t *testing.T, dir string) string {
+	t.Helper()
+	cmd := exec.Command("git", "-C", dir, "rev-parse", "--git-common-dir")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git rev-parse --git-common-dir in %s: %v (%s)", dir, err, string(out))
+	}
+	p := strings.TrimSpace(string(out))
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(dir, p)
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatalf("EvalSymlinks %s: %v", p, err)
+	}
+	return resolved
+}
+
+func TestResolveTargetRepoMultiRepo(t *testing.T) {
+	ctx := context.Background()
+	parent := t.TempDir()
+	appRepo := initTempRepoAt(t, filepath.Join(parent, "app"))
+	gitopsRepo := initTempRepoAt(t, filepath.Join(parent, "gitops"))
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "workspace.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := st.EnsureProject(ctx, "default", "default", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddSource(ctx, "default", "app", appRepo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AddSource(ctx, "default", "gitops", gitopsRepo); err != nil {
+		t.Fatal(err)
+	}
+
+	bp := &model.Blueprint{
+		Project: "default",
+		Nodes: []model.Node{
+			{ID: "app:app", Layer: "app", Service: "app", Kind: "service"},
+		},
+		Gaps: []model.Gap{
+			{
+				ID: "infra:ingress-nginx:readiness_probe", Layer: "infra", TargetID: "infra:ingress-nginx",
+				RuleID: "readiness_probe", Severity: "high", Title: "Configure container readinessProbe",
+				Status: model.StatusOpen, EvidenceFile: "iac/gitops/deploy.yaml",
+			},
+			{
+				ID: "app:app:log_correlation", Layer: "app", TargetID: "app:app",
+				RuleID: "log_correlation", Severity: "medium", Title: "Emit structured logs with trace correlation",
+				Status: model.StatusOpen, EvidenceFile: "main.go",
+			},
+		},
+	}
+	if err := st.SaveDiscovery(ctx, bp); err != nil {
+		t.Fatal(err)
+	}
+
+	needsHuman := "```json\n{\"outcome\":\"needs_human\",\"target_team\":\"Platform\",\"impact\":\"infra change\",\"exact_action\":\"edit iac/gitops/deploy.yaml\"}\n```"
+
+	// Infra gap with iac/ evidence -> worktree must be created in the gitops repo.
+	var infraCommonDir string
+	resInfra, err := remediate.Run(ctx, remediate.Options{
+		RepoPath: appRepo,
+		GapID:    "infra:ingress-nginx:readiness_probe",
+		Store:    st,
+		PiRunner: func(_ context.Context, wtDir string, _ model.Gap) (string, error) {
+			infraCommonDir = gitCommonDir(t, wtDir)
+			return needsHuman, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("infra gap run failed: %v", err)
+	}
+	if resInfra.Status != model.StatusNeedsHuman {
+		t.Fatalf("expected needs_human, got %+v", resInfra)
+	}
+	wantGitops := gitCommonDir(t, gitopsRepo)
+	wantApp := gitCommonDir(t, appRepo)
+	if infraCommonDir != wantGitops {
+		t.Fatalf("expected worktree in gitops repo %s, got common dir %s (app repo is %s)", wantGitops, infraCommonDir, wantApp)
+	}
+
+	// App gap without iac/ evidence -> worktree stays in the primary app repo.
+	var appCommonDir string
+	resApp, err := remediate.Run(ctx, remediate.Options{
+		RepoPath: appRepo,
+		GapID:    "app:app:log_correlation",
+		Store:    st,
+		PiRunner: func(_ context.Context, wtDir string, _ model.Gap) (string, error) {
+			appCommonDir = gitCommonDir(t, wtDir)
+			return needsHuman, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("app gap run failed: %v", err)
+	}
+	if resApp.Status != model.StatusNeedsHuman {
+		t.Fatalf("expected needs_human, got %+v", resApp)
+	}
+	if appCommonDir != wantApp {
+		t.Fatalf("expected worktree in app repo %s, got common dir %s", wantApp, appCommonDir)
+	}
 }
 
 func TestAgentFixAndHumanFallbackPaths(t *testing.T) {
