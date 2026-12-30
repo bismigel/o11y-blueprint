@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/bismigel/o11y-blueprint/internal/model"
@@ -17,7 +19,7 @@ var (
 	nixHostRe       = regexp.MustCompile(`\bnetworking\.hostName\s*=\s*"([a-zA-Z0-9][\w.-]*)"\s*;`)
 	nixIPRe         = regexp.MustCompile(`\baddress\s*=\s*(?:\[\s*)?"(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?"`)
 	nixNodeIPRe     = regexp.MustCompile(`--(?:node-ip|advertise-address)=(\d{1,3}(?:\.\d{1,3}){3})`)
-	tfResourceRe    = regexp.MustCompile(`resource\s+"(kubernetes_deployment|kubernetes_stateful_set|aws_ecs_service|aws_instance|google_compute_instance|azurerm_linux_virtual_machine)"\s+"([^"]+)"`)
+	tfResourceRe    = regexp.MustCompile(`resource\s+"(kubernetes_deployment|kubernetes_stateful_set|aws_ecs_service|aws_instance|aws_lb|aws_alb|aws_lb_target_group|aws_db_instance|aws_rds_cluster|aws_elasticache_cluster|aws_sqs_queue|aws_ecs_cluster|google_compute_instance|google_sql_database_instance|google_container_cluster|azurerm_linux_virtual_machine)"\s+"([^"]+)"`)
 	ansibleNameRe   = regexp.MustCompile(`(?i)(?:^|/)(?:inventory|hosts)(?:[-_.][^/]*)?\.ya?ml$`)
 	ansibleHintRe   = regexp.MustCompile(`(?m)^\s*ansible_(?:host|connection):`)
 	rsHashSuffixRe  = regexp.MustCompile(`-[a-z0-9]{5,10}$`)
@@ -183,6 +185,9 @@ func probeInfra(ctx context.Context, project string, files []SourceFile, k8sDump
 				if rt == "aws_instance" || rt == "google_compute_instance" || rt == "azurerm_linux_virtual_machine" {
 					rType = "host"
 				}
+				if rt == "aws_db_instance" || rt == "aws_rds_cluster" || rt == "aws_elasticache_cluster" || rt == "google_sql_database_instance" {
+					rType = "datastore"
+				}
 				add(model.Node{
 					ID: fmt.Sprintf("infra-tf-%s-%s", Slug(rt), Slug(rn)), Layer: "infra", Label: rt + " " + rn,
 					Service: Slug(rn), Kind: Slug(rt), Platform: "terraform", RuntimeType: rType,
@@ -207,8 +212,16 @@ func probeInfra(ctx context.Context, project string, files []SourceFile, k8sDump
 
 		// Docker Compose
 		if strings.Contains(filepath.Base(lower), "compose") {
-			for _, cn := range parseCompose(f) {
+			cnodes, ccalls := parseCompose(f)
+			for _, cn := range cnodes {
 				add(cn)
+			}
+			for _, c := range ccalls {
+				key := c.From + "->" + c.Dest + ":" + c.Protocol
+				if !envCallSeen[key] {
+					envCallSeen[key] = true
+					envCalls = append(envCalls, c)
+				}
 			}
 		}
 
@@ -524,33 +537,199 @@ func parseAnsibleHosts(f SourceFile) []model.Node {
 	return out
 }
 
-func parseCompose(f SourceFile) []model.Node {
+func parseCompose(f SourceFile) ([]model.Node, []AppCall) {
 	var doc struct {
 		Services map[string]struct {
 			Image       string `yaml:"image"`
 			Healthcheck any    `yaml:"healthcheck"`
+			Ports       []any  `yaml:"ports"`
+			DependsOn   any    `yaml:"depends_on"`
+			Environment any    `yaml:"environment"`
 		} `yaml:"services"`
 	}
 	if err := yaml.Unmarshal([]byte(f.Content), &doc); err != nil {
-		return nil
+		return nil, nil
 	}
 	var out []model.Node
+	var calls []AppCall
 	for name, svc := range doc.Services {
 		obs := model.Observability{Evidence: map[string]string{}}
 		if svc.Healthcheck != nil {
 			obs.ReadinessProbe = true
 		}
 		rt := "container"
-		if datastoreImgRe.MatchString(svc.Image) {
+		if o11yCollectorRe.MatchString(name) || o11yCollectorRe.MatchString(svc.Image) {
+			rt = "collector"
+			obs.Evidence["melt_component"] = meltComponentRole(name + " " + svc.Image)
+		} else if datastoreImgRe.MatchString(svc.Image) || strings.Contains(strings.ToLower(svc.Image), "valkey") {
 			rt = "datastore"
 		}
+		var ports []int
+		portSeen := map[int]bool{}
+		for _, p := range svc.Ports {
+			if port, ok := composePort(p); ok && port > 0 && !portSeen[port] {
+				portSeen[port] = true
+				ports = append(ports, port)
+			}
+		}
+		svcSlug := Slug(name)
+		for _, kv := range composeEnv(svc.Environment) {
+			ename := strings.ToUpper(kv[0])
+			eval := strings.TrimSpace(kv[1])
+			if ename == "OTEL_EXPORTER_OTLP_ENDPOINT" || ename == "OTEL_SERVICE_NAME" || ename == "COLLECTOR_SERVICE_ADDR" {
+				obs.OTelWired = true
+				obs.Evidence["otel_wiring"] = f.Path + ":1"
+			}
+			if eval != "" && (strings.HasSuffix(ename, "_ADDR") || strings.HasSuffix(ename, "_URL") || strings.HasSuffix(ename, "_HOST") || strings.HasSuffix(ename, "_ENDPOINT")) && !strings.Contains(ename, "COLLECTOR") && !strings.Contains(ename, "OTLP") {
+				for _, part := range strings.Split(eval, ",") {
+					part = strings.TrimSpace(part)
+					if m := envHostPortRe.FindStringSubmatch(part); m != nil {
+						host := strings.ToLower(m[1])
+						port := m[2]
+						if strings.Contains(host, ".") {
+							host = strings.SplitN(host, ".", 2)[0]
+						}
+						dest := Slug(host)
+						if dest == "" || dest == svcSlug || ignoreHostRe.MatchString(host) {
+							continue
+						}
+						proto := "grpc"
+						if strings.HasPrefix(strings.ToLower(part), "https://") {
+							proto = "https"
+						} else if strings.HasPrefix(strings.ToLower(part), "http://") {
+							proto = "http"
+						} else if port == "6379" || strings.Contains(ename, "REDIS") {
+							proto = "redis"
+						} else if port == "5432" || strings.Contains(ename, "POSTGRES") {
+							proto = "postgres"
+						}
+						tlsMode := "no"
+						if proto == "https" {
+							tlsMode = "yes"
+						}
+						calls = append(calls, AppCall{
+							From: svcSlug, Dest: dest, Protocol: proto, TLS: tlsMode,
+							TargetURL: part, Evidence: f.Path + ":1",
+						})
+					}
+				}
+			}
+		}
+		for _, dep := range composeDependsOn(svc.DependsOn) {
+			if o11yCollectorRe.MatchString(dep) {
+				continue
+			}
+			low := strings.ToLower(dep)
+			proto := "http"
+			if strings.Contains(low, "redis") || strings.Contains(low, "valkey") || strings.Contains(low, "cache") {
+				proto = "redis"
+			} else if strings.Contains(low, "postgres") || strings.Contains(low, "db") {
+				proto = "postgres"
+			}
+			calls = append(calls, AppCall{
+				From: svcSlug, Dest: Slug(dep), Protocol: proto, TLS: "no",
+				Evidence: f.Path + ":1",
+			})
+		}
+		identity := &model.Identity{Name: svcSlug}
+		if svc.Image != "" {
+			identity.Images = []string{svc.Image}
+		}
 		out = append(out, model.Node{
-			ID: "infra-compose-" + Slug(name), Layer: "infra", Label: "Compose " + name,
-			Service: Slug(name), Kind: "compose", Platform: "compose", RuntimeType: rt,
-			SourceFiles: []string{f.Path},
-			Identity:    &model.Identity{Name: Slug(name)},
-			Obs:         obs,
+			ID: "infra-compose-" + svcSlug, Layer: "infra", Label: "Compose " + name,
+			Service: svcSlug, Kind: "compose", Platform: "compose", RuntimeType: rt,
+			Ports: ports, SourceFiles: []string{f.Path},
+			Identity: identity,
+			Obs:      obs,
 		})
+	}
+	return out, calls
+}
+
+// composePort extracts the container port from a compose ports entry: string
+// forms "8080:8080", "127.0.0.1:5432:5432", "6379" (optionally suffixed with
+// /tcp or /udp), or a map form with a "target" key.
+func composePort(p any) (int, bool) {
+	switch v := p.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if i := strings.Index(s, "/"); i >= 0 {
+			s = s[:i]
+		}
+		if i := strings.LastIndex(s, ":"); i >= 0 {
+			s = s[i+1:]
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil {
+			return 0, false
+		}
+		return n, true
+	case map[string]any:
+		switch t := v["target"].(type) {
+		case int:
+			return t, true
+		case string:
+			n, err := strconv.Atoi(t)
+			if err == nil {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// composeEnv normalizes a compose environment entry (map or "KEY=VALUE" list)
+// into sorted key/value pairs.
+func composeEnv(env any) [][2]string {
+	var out [][2]string
+	switch v := env.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			s := ""
+			switch t := v[k].(type) {
+			case string:
+				s = t
+			case nil:
+			default:
+				s = fmt.Sprintf("%v", t)
+			}
+			out = append(out, [2]string{k, s})
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if i := strings.Index(s, "="); i >= 0 {
+					out = append(out, [2]string{s[:i], s[i+1:]})
+				} else {
+					out = append(out, [2]string{s, ""})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// composeDependsOn normalizes depends_on (list of service names or a map
+// keyed by service name) into service names.
+func composeDependsOn(dep any) []string {
+	var out []string
+	switch v := dep.(type) {
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+	case map[string]any:
+		for k := range v {
+			out = append(out, k)
+		}
+		sort.Strings(out)
 	}
 	return out
 }

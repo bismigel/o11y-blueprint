@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/bismigel/o11y-blueprint/internal/graph"
+	"github.com/bismigel/o11y-blueprint/internal/model"
 	"github.com/bismigel/o11y-blueprint/internal/probes"
 )
 
@@ -61,6 +62,104 @@ func TestCheckoutPlatformThreeLayerDiscoveryAndJourneys(t *testing.T) {
 	if len(bp.Gaps) == 0 {
 		t.Fatal("expected detected observability gaps")
 	}
+}
+
+func TestComposeCollectorsAndDatastoreLinking(t *testing.T) {
+	dir := t.TempDir()
+	compose := `services:
+  otel-collector:
+    image: otel/opentelemetry-collector:latest
+    ports:
+      - "4317:4317"
+      - "127.0.0.1:4318:4318"
+  db:
+    image: postgres:17
+    ports:
+      - "5432:5432"
+  backend:
+    image: example/backend:1
+    depends_on:
+      - db
+    environment:
+      DATABASE_URL: postgres:5432
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte(compose), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := probes.Run(context.Background(), probes.Options{RepoPath: dir})
+	if err != nil {
+		t.Fatalf("probes.Run: %v", err)
+	}
+	bp := graph.Build(raw)
+
+	var collector, db, backend *model.Node
+	for i := range bp.Nodes {
+		n := &bp.Nodes[i]
+		switch n.ID {
+		case "infra-compose-otel-collector":
+			collector = n
+		case "infra-compose-db":
+			db = n
+		case "infra-compose-backend":
+			backend = n
+		}
+		if n.ID == "infra-postgres-postgres" {
+			t.Fatal("postgres call was not resolved to the compose db service; got external stub node")
+		}
+	}
+	if collector == nil || db == nil || backend == nil {
+		t.Fatalf("expected compose nodes for otel-collector, db, backend; got collector=%v db=%v backend=%v",
+			collector != nil, db != nil, backend != nil)
+	}
+	if collector.RuntimeType != "collector" {
+		t.Errorf("otel-collector RuntimeType = %q, want collector", collector.RuntimeType)
+	}
+	if collector.Obs.Evidence["melt_component"] == "" {
+		t.Error("otel-collector missing melt_component evidence")
+	}
+	if !containsInt(collector.Ports, 4317) || !containsInt(collector.Ports, 4318) {
+		t.Errorf("otel-collector ports = %v, want [4317 4318]", collector.Ports)
+	}
+	if db.RuntimeType != "datastore" {
+		t.Errorf("db RuntimeType = %q, want datastore", db.RuntimeType)
+	}
+	if !containsInt(db.Ports, 5432) {
+		t.Errorf("db ports = %v, want [5432]", db.Ports)
+	}
+	if !backend.Obs.OTelWired {
+		t.Error("backend should be marked OTelWired from OTEL_EXPORTER_OTLP_ENDPOINT")
+	}
+
+	foundLink := false
+	for _, e := range bp.Edges {
+		if e.From == "infra-compose-backend" && e.To == "infra-compose-db" {
+			foundLink = true
+		}
+	}
+	if !foundLink {
+		t.Error("expected edge backend -> db (infra-compose-backend -> infra-compose-db)")
+	}
+
+	foundPgCall := false
+	for _, c := range raw.InfraEnvCalls {
+		if c.From == "backend" && c.Dest == "postgres" && c.Protocol == "postgres" {
+			foundPgCall = true
+		}
+	}
+	if !foundPgCall {
+		t.Error("expected extracted env call backend -> postgres (protocol postgres) from DATABASE_URL")
+	}
+}
+
+func containsInt(slice []int, val int) bool {
+	for _, v := range slice {
+		if v == val {
+			return true
+		}
+	}
+	return false
 }
 
 func TestHostFusionAndPodPlacement(t *testing.T) {

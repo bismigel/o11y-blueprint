@@ -77,6 +77,10 @@ func Build(raw *probes.RawDiscovery) *model.Blueprint {
 				}
 			}
 			primaryAppFallback := appNodes[i].Service == projSlug && in.Service == "app"
+			if !primaryAppFallback && appNodes[i].Service == "app" && (in.Service == "app" || in.Service == "backend" || in.Service == projSlug) &&
+				in.RuntimeType != "datastore" && in.RuntimeType != "collector" && in.RuntimeType != "host" && in.RuntimeType != "external" {
+				primaryAppFallback = true
+			}
 			if in.Service == appNodes[i].Service || imgMatch || primaryAppFallback || (in.Identity != nil && (in.Identity.Labels["app"] == appNodes[i].Service || in.Identity.Labels["app.kubernetes.io/name"] == appNodes[i].Service)) {
 				appNodes[i].RunsOn = appendUnique(appNodes[i].RunsOn, in.ID)
 			}
@@ -88,13 +92,27 @@ func Build(raw *probes.RawDiscovery) *model.Blueprint {
 	for _, n := range infraNodes {
 		infraByName[n.ID] = n
 		infraByName[n.Service] = n
-		if n.RuntimeType == "datastore" && strings.Contains(n.Service, "pg") {
-			infraByName["postgres"] = n
-		}
-		isRedis := strings.Contains(n.Service, "redis") || n.Service == "cache"
+		isPg := n.RuntimeType == "datastore" && (strings.Contains(n.Service, "pg") || strings.Contains(n.Service, "postgres"))
+		isRedis := strings.Contains(n.Service, "redis") || strings.Contains(n.Service, "valkey") || n.Service == "cache"
 		for _, p := range n.Ports {
 			if p == 6379 {
 				isRedis = true
+			}
+		}
+		if n.RuntimeType == "datastore" && n.Identity != nil {
+			for _, img := range n.Identity.Images {
+				low := strings.ToLower(img)
+				if strings.Contains(low, "postgres") {
+					isPg = true
+				}
+				if strings.Contains(low, "redis") || strings.Contains(low, "valkey") {
+					isRedis = true
+				}
+			}
+		}
+		if isPg {
+			if _, ok := infraByName["postgres"]; !ok {
+				infraByName["postgres"] = n
 			}
 		}
 		if isRedis {
