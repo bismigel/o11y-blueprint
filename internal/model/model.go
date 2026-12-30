@@ -10,16 +10,27 @@ const (
 	StatusRegression      = "regression"
 )
 
+type BlindPath struct {
+	JourneyID   string   `json:"journey_id"`
+	JourneyName string   `json:"journey_name"`
+	Nodes       []string `json:"nodes"`
+	HopCount    int      `json:"hop_count"`
+	Reason      string   `json:"reason"`
+}
+
 type Blueprint struct {
-	Project        string       `json:"project"`
-	RepoPath       string       `json:"repo_path,omitempty"`
-	GeneratedAt    string       `json:"generated_at"`
-	OTelCollectors []string     `json:"otel_collectors,omitempty"`
-	Journeys       []Journey    `json:"journeys"`
-	Nodes          []Node       `json:"nodes"`
-	Edges          []Edge       `json:"edges"`
-	Gaps           []Gap        `json:"gaps"`
-	Score          ScoreSummary `json:"score"`
+	Project              string         `json:"project"`
+	RepoPath             string         `json:"repo_path,omitempty"`
+	GeneratedAt          string         `json:"generated_at"`
+	OTelCollectors       []string       `json:"otel_collectors,omitempty"`
+	Journeys             []Journey      `json:"journeys"`
+	Nodes                []Node         `json:"nodes"`
+	Edges                []Edge         `json:"edges"`
+	Gaps                 []Gap          `json:"gaps"`
+	Score                ScoreSummary   `json:"score"`
+	SPOFs                []string       `json:"spofs,omitempty"`
+	BlindPaths           []BlindPath    `json:"blind_paths,omitempty"`
+	JourneyDetectability map[string]int `json:"journey_detectability,omitempty"`
 }
 
 type Journey struct {
@@ -93,6 +104,10 @@ type Node struct {
 	SourceFiles         []string      `json:"source_files,omitempty"`
 	DiscoveredInRuntime bool          `json:"discovered_in_runtime,omitempty"`
 	ScrapeStatus        string        `json:"scrape_status,omitempty"` // up | down | missing
+	BlastRadius         int           `json:"blast_radius,omitempty"`
+	UpstreamJourneys    []string      `json:"upstream_journeys,omitempty"`
+	Centrality          float64       `json:"centrality,omitempty"`
+	SPOF                bool          `json:"spof,omitempty"`
 	Identity            *Identity     `json:"identity,omitempty"`
 	Obs                 Observability `json:"obs"`
 }
@@ -134,6 +149,7 @@ type Gap struct {
 	RuleID         string          `json:"rule_id"`
 	Priority       string          `json:"priority,omitempty"` // P0 | P1 | P2
 	QuickWin       bool            `json:"quick_win,omitempty"`
+	ImpactScore    float64         `json:"impact_score,omitempty"`
 	Severity       string          `json:"severity"` // critical | high | medium
 	Title          string          `json:"title"`
 	Status         string          `json:"status"`
