@@ -77,6 +77,17 @@
   let showTelemetryFlow = $state(false);
   let blastNodeId = $state('');
 
+  // Agent Fix modal state
+  let showFixModal = $state(false);
+  let fixTargetGap = $state(null);
+  let fixModelChoice = $state('');
+  let fixRepoChoice = $state('');
+  let fixStage = $state('idle'); // idle | worktree | agent | proof | commit | done | error
+  let fixErrIdx = $state(0);
+  let fixLogOpen = $state(true);
+  let fixLogEl = $state(null);
+  let fixingTargetId = $state('');
+
   // Pan & zoom + local drag offsets
   let panX = $state(28);
   let panY = $state(62);
@@ -762,6 +773,7 @@
       n.runtime_type === 'host' ? 'host-node' : '',
       selectedNodeId === n.id || blastNodeId === n.id ? 'selected' : '',
       hoveredGapTarget === n.id ? 'hovered' : '',
+      fixingTargetId === n.id ? 'fixing-target' : '',
       dimJourney || dimSearch || dimBlast ? 'dimmed' : '',
     ].filter(Boolean).join(' ');
   }
@@ -860,12 +872,140 @@
     }
   }
 
-  async function triggerFix(gapId) {
+  // Agent Fix modal: 4-step progress + target highlighting.
+  const fixSteps = ['worktree', 'agent', 'proof', 'commit'];
+  const fixStepLabels = ['Worktree', 'Agent Editing', 'Proof Check', 'Commit / PR'];
+
+  const fixStageIdx = $derived(
+    fixStage === 'done'
+      ? fixSteps.length
+      : fixStage === 'error'
+        ? fixErrIdx
+        : fixSteps.indexOf(fixStage)
+  );
+
+  function fixStepClass(i) {
+    if (fixStage === 'error' && i === fixStageIdx) return 'error';
+    if (i < fixStageIdx) return 'done';
+    if (i === fixStageIdx) return 'active';
+    return '';
+  }
+
+  // Unique attachable repo paths (app/gitops/infra sources) for the Target Repo picker.
+  const fixRepoOptions = $derived.by(() => {
+    const seen = new Set();
+    const out = [];
+    for (const s of project?.sources || []) {
+      if (s.role !== 'app' && s.role !== 'gitops' && s.role !== 'infra') continue;
+      if (!s.path || seen.has(s.path)) continue;
+      seen.add(s.path);
+      out.push(s.path);
+    }
+    return out;
+  });
+
+  const fixResultForModal = $derived(
+    lastFixResult && fixTargetGap && lastFixResult.gap_id === fixTargetGap.id ? lastFixResult : null
+  );
+  const fixBranchName = $derived(
+    fixResultForModal?.pr_url?.startsWith('branch:') ? fixResultForModal.pr_url.slice(7) : ''
+  );
+  const fixDiffCmd = $derived(
+    fixBranchName ? `git -C ${fixResultForModal.repo_path || '.'} diff HEAD..${fixBranchName}` : ''
+  );
+  const fixMergeCmd = $derived(
+    fixBranchName ? `git -C ${fixResultForModal.repo_path || '.'} merge ${fixBranchName}` : ''
+  );
+
+  // Color-coded unified diff lines (avoids {@const} in the template).
+  const fixDiffLines = $derived.by(() => {
+    const patch = fixResultForModal?.diff_patch || '';
+    if (!patch) return [];
+    return patch.split('\n').map((ln) => {
+      let cls = '';
+      if (ln.startsWith('@@')) cls = 'diff-hunk';
+      else if (ln.startsWith('+++') || ln.startsWith('---')) cls = '';
+      else if (ln.startsWith('+')) cls = 'diff-add';
+      else if (ln.startsWith('-')) cls = 'diff-del';
+      return { ln, cls };
+    });
+  });
+
+  $effect(() => {
+    if (fixLogEl && fixLiveLines.length) fixLogEl.scrollTop = fixLogEl.scrollHeight;
+  });
+
+  // Map an SSE log line to a fix stage: explicit [step:*] markers first, keyword fallback.
+  function detectFixStage(line) {
+    const m = /\[step:(worktree|agent|proof|commit)\]/.exec(line);
+    if (m) return m[1];
+    const l = line.toLowerCase();
+    if (l.includes('worktree')) return 'worktree';
+    if (l.includes('commit') || l.includes('push') || l.includes('draft pr')) return 'commit';
+    if (l.includes('proof')) return 'proof';
+    if (l.includes('running pi') || l.includes('agent')) return 'agent';
+    return '';
+  }
+
+  function openFixModal(g) {
+    if (!g) return;
+    fixTargetGap = g;
+    fixModelChoice = selectedModel;
+    fixRepoChoice = '';
+    showFixModal = true;
+    fixLogOpen = true;
+    fixingTargetId = g.target_id || '';
+    hoveredGapTarget = g.target_id || null;
+    selectedGapId = g.id;
+    const nodes = blueprint?.nodes || [];
+    const edges = blueprint?.edges || [];
+    if (nodes.some((n) => n.id === g.target_id)) {
+      selectedNodeId = g.target_id;
+      selectedEdgeId = null;
+    } else if (edges.some((e) => e.id === g.target_id)) {
+      selectedEdgeId = g.target_id;
+      selectedNodeId = null;
+    }
+    if (!busy.startsWith('fix:')) {
+      fixStage = 'idle';
+      fixLiveLines = [];
+    }
+  }
+
+  function closeFixModal() {
+    showFixModal = false;
+    if (!busy.startsWith('fix:')) {
+      fixingTargetId = '';
+      hoveredGapTarget = null;
+    }
+  }
+
+  function openFixDetails() {
+    const g =
+      fixTargetGap ||
+      allGaps.find((x) => x.id === (lastFixResult?.gap_id || selectedGapId)) ||
+      null;
+    if (g) openFixModal(g);
+    else notify('No fix details available yet');
+  }
+
+  async function copyText(txt, label) {
+    try {
+      await navigator.clipboard.writeText(txt);
+      notify(label + ' copied to clipboard');
+    } catch (e) {
+      notify('Copy failed: ' + e.message);
+    }
+  }
+
+  async function runAgentFix(gapId, model, repoPath) {
     busy = 'fix:' + gapId;
     fixElapsed = 0;
     fixLiveLines = [];
     lastFixResult = null;
-    fixStatusBanner = `Running pi (${selectedModel || defaultModel || 'default'}) in isolated git worktree for ${gapId}...`;
+    fixStage = 'worktree';
+    fixLogOpen = true;
+    fixStatusBanner = `Running pi (${model || defaultModel || 'default'}) in isolated git worktree for ${gapId}...`;
     drawerTab = 'gaps';
     selectedGapId = gapId;
     const timer = setInterval(() => { fixElapsed += 1; }, 1000);
@@ -873,7 +1013,7 @@
       const res = await fetch('/api/fix/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ gap_id: gapId, model: selectedModel }),
+        body: JSON.stringify({ gap_id: gapId, model: model, repo_path: repoPath }),
       });
       if (!res.ok || !res.body) {
         const errData = await res.json().catch(() => ({}));
@@ -897,7 +1037,9 @@
           const ev = evLine.slice(7).trim();
           const payload = JSON.parse(dataLine.slice(6));
           if (ev === 'log' && payload.line) {
-            fixLiveLines = [...fixLiveLines.slice(-14), payload.line];
+            fixLiveLines = [...fixLiveLines.slice(-39), payload.line];
+            const st = detectFixStage(payload.line);
+            if (st) fixStage = st;
           } else if (ev === 'done') {
             doneResult = payload.result;
           } else if (ev === 'error') {
@@ -913,8 +1055,11 @@
           : `Fix verified in worktree (${doneResult.pr_url || doneResult.branch})`;
         notify(fixStatusBanner);
       }
+      fixStage = 'done';
       await load();
     } catch (e) {
+      fixErrIdx = Math.max(0, fixStageIdx);
+      fixStage = 'error';
       fixStatusBanner = 'Fix error: ' + e.message;
       notify('Fix failed: ' + e.message);
     } finally {
@@ -1366,7 +1511,7 @@
                   <button class={g.status === 'implemented' ? 'active' : ''} disabled={busy === g.id || readOnly} onclick={() => triggerVerify(g.id)}>
                     {busy === g.id ? 'Checking...' : g.status === 'implemented' ? 'Verify Live' : 'Verify'}
                   </button>
-                  <button disabled={busy === 'fix:' + g.id || readOnly} onclick={() => triggerFix(g.id)}>
+                  <button disabled={busy === 'fix:' + g.id || readOnly} onclick={() => openFixModal(g)}>
                     {busy === 'fix:' + g.id ? 'Running...' : 'Try Agent Fix'}
                   </button>
                 </div>
@@ -1721,7 +1866,7 @@
                 </div>
                 <div class="gap-actions" onclick={(e) => e.stopPropagation()}>
                   <button disabled={busy === g.id || readOnly} onclick={() => triggerVerify(g.id)}>Verify</button>
-                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => triggerFix(g.id)}>Try Agent Fix</button>
+                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => openFixModal(g)}>Try Agent Fix</button>
                 </div>
               </div>
             {/each}
@@ -1740,7 +1885,7 @@
                 </div>
                 <div class="gap-actions" onclick={(e) => e.stopPropagation()}>
                   <button disabled={busy === g.id || readOnly} onclick={() => triggerVerify(g.id)}>Verify</button>
-                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => triggerFix(g.id)}>Try Agent Fix</button>
+                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => openFixModal(g)}>Try Agent Fix</button>
                 </div>
               </div>
             {/each}
@@ -1814,9 +1959,14 @@
                     {busy.startsWith('fix:') ? `Agent Fix running (${fixElapsed}s)` : 'Agent Fix Status'}
                   </strong>
                 </div>
-                {#if !busy.startsWith('fix:')}
-                  <button onclick={() => { fixStatusBanner = ''; lastFixResult = null; }}>Dismiss</button>
-                {/if}
+                <div style="display:flex;gap:6px;">
+                  <button onclick={openFixDetails} title="Reopen the Agent Fix modal with live progress and results">
+                    Open Fix Details
+                  </button>
+                  {#if !busy.startsWith('fix:')}
+                    <button onclick={() => { fixStatusBanner = ''; lastFixResult = null; }}>Dismiss</button>
+                  {/if}
+                </div>
               </div>
               <div style="margin-top:5px;font-size:11px;color:var(--muted);">{fixStatusBanner}</div>
               {#if fixLiveLines.length}
@@ -1905,7 +2055,7 @@ git merge {selectedGap.pr_url.slice(7)}</pre>
                 <button class={g.status === 'implemented' ? 'active' : ''} disabled={busy === g.id || readOnly} onclick={() => triggerVerify(g.id)}>
                   {busy === g.id ? 'Checking...' : g.status === 'implemented' ? 'Verify Live' : 'Verify'}
                 </button>
-                <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => triggerFix(g.id)}>
+                <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => openFixModal(g)}>
                   {busy === 'fix:' + g.id ? 'Running pi...' : 'Try Agent Fix'}
                 </button>
               </div>
@@ -1992,6 +2142,132 @@ git merge {selectedGap.pr_url.slice(7)}</pre>
           </div>
         </div>
       </div>
+    </div>
+  </div>
+{/if}
+
+{#if showFixModal && fixTargetGap}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="modal-backdrop" onclick={closeFixModal}>
+    <div class="modal modal-wide" onclick={(e) => e.stopPropagation()}>
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+        <div style="flex:1;min-width:240px;">
+          <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+            <span class="pill {fixTargetGap.priority === 'P0' ? 'danger' : fixTargetGap.priority === 'P1' ? 'warn' : ''}">{fixTargetGap.priority || 'P2'}</span>
+            <span class="pill {fixTargetGap.layer}">{fixTargetGap.layer}</span>
+            {#if fixTargetGap.quick_win}<span class="pill ok">Quick Win</span>{/if}
+            <span class="pill {statusClass(fixTargetGap.status)}">{fixTargetGap.status}</span>
+          </div>
+          <strong style="font-size:15px;display:block;margin-top:6px;">{fixTargetGap.title}</strong>
+          <div style="font-size:11px;color:var(--muted);margin-top:3px;">
+            Target: <code>{fixTargetGap.target_id}</code>
+            {#if fixTargetGap.evidence_file} · Evidence: <code>{fixTargetGap.evidence_file}</code>{/if}
+          </div>
+        </div>
+        <button onclick={closeFixModal}>Close</button>
+      </div>
+
+      <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">
+        <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);flex:1;min-width:180px;">
+          Model
+          <select bind:value={fixModelChoice} disabled={busy.startsWith('fix:')}>
+            <option value="">pi default ({defaultModel || 'auto'})</option>
+            {#each availableModels as m (m.id)}
+              <option value={m.id}>{m.provider} / {m.model}{m.context ? ` (${m.context})` : ''}</option>
+            {/each}
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);flex:1;min-width:180px;">
+          Target Repo
+          <select bind:value={fixRepoChoice} disabled={busy.startsWith('fix:')}>
+            <option value="">Auto (detect from gap)</option>
+            {#each fixRepoOptions as p (p)}
+              <option value={p}>{p}</option>
+            {/each}
+          </select>
+        </label>
+        <button
+          class="active"
+          disabled={busy.startsWith('fix:') || readOnly}
+          onclick={() => runAgentFix(fixTargetGap.id, fixModelChoice, fixRepoChoice)}
+          title="Run the agent fix in an isolated git worktree"
+        >
+          {busy.startsWith('fix:') ? `Running (${fixElapsed}s)` : 'Run Agent Fix'}
+        </button>
+      </div>
+
+      <div class="fix-steps">
+        {#each fixSteps as s, i (s)}
+          <div class="fix-step {fixStepClass(i)}">
+            <span class="fix-step-dot">{i + 1}</span>
+            <span>{fixStepLabels[i]}</span>
+          </div>
+        {/each}
+      </div>
+      {#if fixStage === 'error'}
+        <div class="fix-banner error">Fix failed — see the log below and the sidebar status banner.</div>
+      {/if}
+
+      {#if busy.startsWith('fix:') || fixLiveLines.length}
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <strong style="font-size:12px;">Live Stream Log</strong>
+          {#if !busy.startsWith('fix:')}
+            <button onclick={() => (fixLogOpen = !fixLogOpen)}>{fixLogOpen ? 'Hide' : 'Show'} Log</button>
+          {/if}
+        </div>
+        {#if busy.startsWith('fix:') || fixLogOpen}
+          <div class="fix-log" bind:this={fixLogEl}>{fixLiveLines.join('\n')}</div>
+        {/if}
+      {/if}
+
+      {#if fixResultForModal}
+        <div class="fix-result {fixResultForModal.status === 'needs_human' ? 'warn' : 'ok'}">
+          <div class="fix-banner {fixResultForModal.status === 'needs_human' ? 'warn' : 'ok'}">
+            {fixResultForModal.status === 'needs_human' ? 'Human Handoff Needed' : 'Fix Verified & Committed'}
+          </div>
+          {#if fixResultForModal.summary}
+            <div style="font-size:12px;">{fixResultForModal.summary}</div>
+          {/if}
+          {#if fixResultForModal.repo_path}
+            <div style="font-size:11px;color:var(--muted);">Repo: <code>{fixResultForModal.repo_path}</code></div>
+          {/if}
+
+          {#if fixBranchName}
+            <div style="font-size:12px;">
+              Committed on branch <code>{fixBranchName}</code> (your current branch was not modified):
+            </div>
+            <pre class="code">{fixDiffCmd}
+{fixMergeCmd}</pre>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button onclick={() => copyText(fixDiffCmd, 'Diff command')}>Copy Diff Command</button>
+              <button onclick={() => copyText(fixMergeCmd, 'Merge command')}>Copy Merge Command</button>
+            </div>
+          {:else if fixResultForModal.pr_url}
+            <div style="font-size:12px;">
+              <span class="pill warn">Draft PR:</span>
+              <a href={fixResultForModal.pr_url} target="_blank" rel="noreferrer" style="color:var(--app);">{fixResultForModal.pr_url}</a>
+            </div>
+          {/if}
+
+          {#if fixResultForModal.diff_patch}
+            <div class="diff-viewer">
+              {#each fixDiffLines as dl, i (i)}
+                <div class={dl.cls}>{dl.ln}</div>
+              {/each}
+            </div>
+          {:else if fixResultForModal.diff_stat}
+            <pre class="code">{fixResultForModal.diff_stat}</pre>
+          {/if}
+
+          {#if fixResultForModal.status === 'needs_human' && fixResultForModal.recommendation}
+            <div class="card" style="margin-top:8px;">
+              <span class="pill warn">Human Handoff &rarr; {fixResultForModal.recommendation.target_team}</span>
+              <p style="margin:6px 0 4px;font-size:12px;"><strong>Impact:</strong> {fixResultForModal.recommendation.impact}</p>
+              <pre class="code">{fixResultForModal.recommendation.exact_action}</pre>
+            </div>
+          {/if}
+        </div>
+      {/if}
     </div>
   </div>
 {/if}
