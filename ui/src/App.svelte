@@ -53,6 +53,8 @@
   let selectedJourneyId = $state('');
   let searchQuery = $state('');
   let drawerTab = $state('chat'); // chat | inspector | gaps
+  let navCollapsed = $state(false);
+  let drawerOpen = $state(true);
   let selectedNodeId = $state(null);
   let selectedEdgeId = $state(null);
   let selectedGapId = $state(null);
@@ -257,6 +259,9 @@
   );
   const allEdges = $derived(blueprint?.edges || []);
   const allGaps = $derived(blueprint?.gaps || []);
+  const viewNames = { overview: 'Overview', unified: 'Service Map', app: 'User Journeys', infra: 'Infrastructure', network: 'Network Map' };
+  const currentViewName = $derived(viewNames[activeLayer] || 'Overview');
+  const openGapCount = $derived(allGaps.filter((g) => g.status !== 'resolved').length);
   const journeys = $derived(blueprint?.journeys || []);
 
   const activeJourney = $derived(
@@ -793,6 +798,7 @@
     selectedNodeId = n.id;
     selectedEdgeId = null;
     drawerTab = 'inspector';
+    drawerOpen = true;
     if (diagramLocked) return;
     const off = dragOffsets[n.id] || { dx: 0, dy: 0 };
     draggingNode = n.id;
@@ -968,6 +974,7 @@
     fixModelChoice = selectedModel;
     fixRepoChoice = '';
     showFixModal = true;
+    drawerOpen = true;
     fixLogOpen = true;
     fixingTargetId = g.target_id || '';
     hoveredGapTarget = g.target_id || null;
@@ -1022,6 +1029,7 @@
     fixLogOpen = true;
     fixStatusBanner = `Running pi (${model || defaultModel || 'default'}) in isolated git worktree for ${gapId}...`;
     drawerTab = 'gaps';
+    drawerOpen = true;
     selectedGapId = gapId;
     const timer = setInterval(() => { fixElapsed += 1; }, 1000);
     try {
@@ -1297,9 +1305,81 @@
 <svelte:window onpointermove={onPointerMove} onpointerup={onPointerUp} />
 
 <div class="shell">
+  <nav class="sidenav" class:collapsed={navCollapsed}>
+    <div class="sidenav-brand">
+      <span class="sidenav-brand-icon">◈</span>
+      {#if !navCollapsed}
+        <span class="sidenav-brand-label">o11y-blueprint</span>
+      {/if}
+      <button
+        class="sidenav-collapse"
+        onclick={() => (navCollapsed = !navCollapsed)}
+        title={navCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+      >
+        {navCollapsed ? '»' : '«'}
+      </button>
+    </div>
+
+    <div class="sidenav-section">
+      {#if !navCollapsed}<div class="sidenav-section-title">Views</div>{/if}
+      <button class="nav-item" class:active={activeLayer === 'overview'} onclick={() => (activeLayer = 'overview')} title="Overview">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2" width="5" height="5" rx="1" /><rect x="9" y="2" width="5" height="5" rx="1" /><rect x="2" y="9" width="5" height="5" rx="1" /><rect x="9" y="9" width="5" height="5" rx="1" /></svg>
+        {#if !navCollapsed}<span class="nav-label">Overview</span>{/if}
+      </button>
+      <button class="nav-item" class:active={activeLayer === 'unified'} onclick={() => (activeLayer = 'unified')} title="Service Map">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="3.5" cy="3.5" r="2" /><circle cx="12.5" cy="3.5" r="2" /><circle cx="8" cy="12.5" r="2" /><path d="M5.5 3.5h5M4.4 5.3 6.9 10.6M11.6 5.3 9.1 10.6" /></svg>
+        {#if !navCollapsed}<span class="nav-label">Service Map</span>{/if}
+      </button>
+      <button class="nav-item" class:active={activeLayer === 'app'} onclick={() => (activeLayer = 'app')} title="User Journeys">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="3" cy="13" r="1.6" /><circle cx="13" cy="3" r="1.6" /><path d="M4.6 13H9a3 3 0 0 0 3-3V4.6" stroke-dasharray="2.5 2" /></svg>
+        {#if !navCollapsed}<span class="nav-label">User Journeys</span>{/if}
+      </button>
+      <button class="nav-item" class:active={activeLayer === 'infra'} onclick={() => (activeLayer = 'infra')} title="Infrastructure">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><rect x="2" y="2.5" width="12" height="4.5" rx="1" /><rect x="2" y="9" width="12" height="4.5" rx="1" /><path d="M4.5 4.75h.01M4.5 11.25h.01" /></svg>
+        {#if !navCollapsed}<span class="nav-label">Infrastructure</span>{/if}
+      </button>
+      <button class="nav-item" class:active={activeLayer === 'network'} onclick={() => (activeLayer = 'network')} title="Network Map">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6" /><path d="M2 8h12M8 2c2.2 2.2 2.2 9.8 0 12M8 2c-2.2 2.2-2.2 9.8 0 12" /></svg>
+        {#if !navCollapsed}<span class="nav-label">Network Map</span>{/if}
+      </button>
+    </div>
+
+    <div class="nav-divider"></div>
+
+    <div class="sidenav-section">
+      {#if !navCollapsed}<div class="sidenav-section-title">Workspace</div>{/if}
+      <button class="nav-item" class:active={drawerOpen && drawerTab === 'gaps'} onclick={() => { drawerOpen = true; drawerTab = 'gaps'; }} title="Gaps">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2 14 13.5H2Z" /><path d="M8 6.5v3M8 11.8h.01" /></svg>
+        {#if !navCollapsed}
+          <span class="nav-label">Gaps</span>
+          {#if openGapCount > 0}<span class="nav-badge">{openGapCount}</span>{/if}
+        {/if}
+      </button>
+      <button class="nav-item" class:active={drawerOpen && drawerTab === 'chat'} onclick={() => { drawerOpen = true; drawerTab = 'chat'; }} title="AI Architect">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M7 2 8.4 6 12.5 7.4 8.4 8.8 7 12.8 5.6 8.8 1.5 7.4 5.6 6Z" /><path d="M12.5 10l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7Z" /></svg>
+        {#if !navCollapsed}<span class="nav-label">AI Architect</span>{/if}
+      </button>
+      <button class="nav-item" class:active={drawerOpen && drawerTab === 'inspector'} onclick={() => { drawerOpen = true; drawerTab = 'inspector'; }} title="Inspector">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="4.2" /><path d="M10.2 10.2 14 14" /></svg>
+        {#if !navCollapsed}<span class="nav-label">Inspector</span>{/if}
+      </button>
+      <button class="nav-item" onclick={() => (showProjectModal = true)} title="Project Setup">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="2.2" /><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" /></svg>
+        {#if !navCollapsed}<span class="nav-label">Project Setup</span>{/if}
+      </button>
+    </div>
+
+    <div class="sidenav-bottom">
+      <button class="nav-item" onclick={toggleTheme} title={lightTheme ? 'Switch to dark theme' : 'Switch to light theme'}>
+        <span class="nav-icon">{lightTheme ? '☾' : '☀'}</span>
+        {#if !navCollapsed}<span class="nav-label">{lightTheme ? 'Dark Mode' : 'Light Mode'}</span>{/if}
+      </button>
+    </div>
+  </nav>
+
+  <div class="main-col">
   <header class="topbar">
     <div class="topbar-group" style="min-width:0;">
-      <strong class="brand-title">◈ o11y-blueprint</strong>
       {#if projects.length > 1}
         <select
           value={project?.id || ''}
@@ -1312,18 +1392,11 @@
             <option value={p.id}>{p.name}</option>
           {/each}
         </select>
+      {:else}
+        <strong class="brand-title">{project?.name || blueprint?.project || 'Project'}</strong>
       {/if}
-      <button onclick={() => (showProjectModal = true)} title="Configure projects, repos, GitOps, infra, and runtime sync">
-        Setup
-      </button>
-    </div>
-
-    <div class="tabs nav-segmented">
-      <button class={activeLayer === 'overview' ? 'active' : ''} onclick={() => (activeLayer = 'overview')}>Overview</button>
-      <button class={activeLayer === 'unified' ? 'active' : ''} onclick={() => (activeLayer = 'unified')}>Unified</button>
-      <button class={activeLayer === 'app' ? 'active' : ''} onclick={() => (activeLayer = 'app')}>App</button>
-      <button class={activeLayer === 'infra' ? 'active' : ''} onclick={() => (activeLayer = 'infra')}>Infra</button>
-      <button class={activeLayer === 'network' ? 'active' : ''} onclick={() => (activeLayer = 'network')}>Network</button>
+      <span class="topbar-sep">/</span>
+      <span class="topbar-view-name">{currentViewName}</span>
     </div>
 
     <div class="topbar-group">
@@ -1349,13 +1422,13 @@
       <button disabled={busy === 'all' || readOnly} onclick={() => triggerVerify('')} title="Verify all tracked gaps">
         {busy === 'all' ? 'Verifying...' : 'Verify'}
       </button>
-      <button onclick={toggleTheme} title={lightTheme ? 'Switch to dark theme' : 'Switch to light theme'}>
-        {lightTheme ? '☾' : '☀'}
+      <button class={drawerOpen ? 'active' : ''} onclick={() => (drawerOpen = !drawerOpen)} title="Toggle right panel">
+        Panel
       </button>
     </div>
   </header>
 
-  <div class="workspace">
+  <div class="workspace" class:no-drawer={!drawerOpen}>
     {#if activeLayer === 'overview'}
       <div class="overview-wrap">
         <div class="ov-hero">
@@ -1368,7 +1441,7 @@
             <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
               <button class="active" onclick={() => (activeLayer = 'unified')}>Open Full Architecture Map &rarr;</button>
               <button onclick={() => { activeLayer = 'app'; }}>Explore User Journeys</button>
-              <button onclick={() => { drawerTab = 'gaps'; quickWinsOnly = true; }}>
+              <button onclick={() => { drawerOpen = true; drawerTab = 'gaps'; quickWinsOnly = true; }}>
                 View Quick Wins ({overviewSummary.quickWins.length})
               </button>
               <button onclick={copyMarkdown} title="Copy a plain-English Markdown summary to the clipboard">
@@ -1431,7 +1504,7 @@
                 </div>
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:11px;color:var(--muted);">
                   <span>{c.m.verified} verified · {c.m.configured} configured</span>
-                  <button style="padding:2px 7px;font-size:11px;" onclick={() => { drawerTab = 'gaps'; filterPillar = c.k; }}>
+                  <button style="padding:2px 7px;font-size:11px;" onclick={() => { drawerOpen = true; drawerTab = 'gaps'; filterPillar = c.k; }}>
                     Inspect &rarr;
                   </button>
                 </div>
@@ -1641,7 +1714,7 @@
                 marker-end="url(#arrow)"
                 opacity={(blastRadiusSet && (!blastRadiusSet.has(e.from) || !blastRadiusSet.has(e.to))) || (journeySpotlight && activeLayer === 'unified' && !isJourneyEdge(e)) ? 0.14 : 0.9}
                 class="edge-hit"
-                onclick={() => { selectedEdgeId = e.id; selectedNodeId = null; drawerTab = 'inspector'; }}
+                onclick={() => { selectedEdgeId = e.id; selectedNodeId = null; drawerTab = 'inspector'; drawerOpen = true; }}
               />
             {/if}
           {/each}
@@ -1654,7 +1727,7 @@
             class={nodeClasses(n)}
             style="left:{layout.get(n.id).x}px;top:{layout.get(n.id).y}px;width:{layout.get(n.id).w}px;cursor:{diagramLocked ? 'pointer' : 'grab'};"
             onpointerdown={(e) => onNodePointerDown(e, n)}
-            onclick={() => { selectedNodeId = n.id; selectedEdgeId = null; drawerTab = 'inspector'; }}
+            onclick={() => { selectedNodeId = n.id; selectedEdgeId = null; drawerTab = 'inspector'; drawerOpen = true; }}
           >
             <div class="node-head">
               <span class="node-title" title={n.id}>{displayLabel(n)}</span>
@@ -1728,6 +1801,7 @@
     </div>
     {/if}
 
+    {#if drawerOpen}
     <aside class="drawer">
       <div class="drawer-tabs">
         <button class={drawerTab === 'chat' ? 'active' : ''} onclick={() => (drawerTab = 'chat')}>
@@ -1875,7 +1949,7 @@
             {/if}
 
             {#each gapsByTarget.get(selectedNode.id) || [] as g (g.id)}
-              <div class="gap-card" onclick={() => { selectedGapId = g.id; drawerTab = 'gaps'; }}>
+              <div class="gap-card" onclick={() => { selectedGapId = g.id; drawerTab = 'gaps'; drawerOpen = true; }}>
                 <div style="display:flex;justify-content:space-between;gap:6px;">
                   <strong>{g.title}</strong>
                   <span class="pill {statusClass(g.status)}">{g.status}</span>
@@ -1894,7 +1968,7 @@
               </div>
             </div>
             {#each gapsByTarget.get(selectedEdge.id) || [] as g (g.id)}
-              <div class="gap-card" onclick={() => { selectedGapId = g.id; drawerTab = 'gaps'; }}>
+              <div class="gap-card" onclick={() => { selectedGapId = g.id; drawerTab = 'gaps'; drawerOpen = true; }}>
                 <div style="display:flex;justify-content:space-between;gap:6px;">
                   <strong>{g.title}</strong>
                   <span class="pill {statusClass(g.status)}">{g.status}</span>
@@ -2089,6 +2163,8 @@ git merge {selectedGap.pr_url.slice(7)}</pre>
         {/if}
       </div>
     </aside>
+    {/if}
+  </div>
   </div>
 </div>
 
