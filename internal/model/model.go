@@ -188,10 +188,14 @@ type ChatAction struct {
 	Path           string          `json:"path,omitempty"`
 	Notes          string          `json:"notes,omitempty"`
 	TargetStack    string          `json:"target_stack,omitempty"`
-	K8sNamespace   string          `json:"k8s_namespace,omitempty"`
-	PromURL        string          `json:"prom_url,omitempty"`
-	LogsURL        string          `json:"logs_url,omitempty"`
-	TracesURL      string          `json:"traces_url,omitempty"`
+	K8sNamespace      string            `json:"k8s_namespace,omitempty"`
+	PromURL           string            `json:"prom_url,omitempty"`
+	LogsURL           string            `json:"logs_url,omitempty"`
+	TracesURL         string            `json:"traces_url,omitempty"`
+	AlertsURL         string            `json:"alerts_url,omitempty"`
+	GrafanaURL        string            `json:"grafana_url,omitempty"`
+	GrafanaDashboards map[string]string `json:"grafana_dashboards,omitempty"`
+	DatadogSite       string            `json:"datadog_site,omitempty"`
 	Journey        *Journey        `json:"journey,omitempty"`
 	JourneyID      string          `json:"journey_id,omitempty"`
 	Node           *Node           `json:"node,omitempty"`

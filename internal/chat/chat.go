@@ -251,6 +251,24 @@ func Send(ctx context.Context, opts Options) (*Result, error) {
 				_ = opts.Store.SetMeta(ctx, "traces_url", strings.TrimSpace(act.TracesURL))
 				changed = true
 			}
+			if act.AlertsURL != "" {
+				_ = opts.Store.SetMeta(ctx, "alerts_url", strings.TrimSpace(act.AlertsURL))
+				changed = true
+			}
+			if act.GrafanaURL != "" {
+				_ = opts.Store.SetMeta(ctx, "grafana_url", strings.TrimSpace(act.GrafanaURL))
+				changed = true
+			}
+			if len(act.GrafanaDashboards) > 0 {
+				if b, err := json.Marshal(act.GrafanaDashboards); err == nil {
+					_ = opts.Store.SetMeta(ctx, "grafana_dashboards", string(b))
+					changed = true
+				}
+			}
+			if act.DatadogSite != "" {
+				_ = opts.Store.SetMeta(ctx, "datadog_site", strings.TrimSpace(act.DatadogSite))
+				changed = true
+			}
 			if changed {
 				applied = append(applied, act)
 			}

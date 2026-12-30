@@ -355,6 +355,18 @@
     showIntegrationsModal = true;
   }
 
+  async function discoverViaMCP() {
+    if (readOnly) { notify('Read-only mode enabled'); return; }
+    const mcps = (integStatus?.mcp_servers || []).map((m) => `${m.name} (${m.category})`).join(', ');
+    showIntegrationsModal = false;
+    drawerOpen = true;
+    drawerTab = 'chat';
+    chatInput = `Using read-only queries on my configured MCP servers (${mcps || 'Datadog/Grafana/AWS/GCP'}) and attached repos, discover existing monitoring setup for "${project?.name || blueprint?.project || 'this project'}": find Grafana URL & dashboard UIDs, Prometheus/VictoriaMetrics/vmalert URLs, Datadog site/monitors, and any cloud infra/network resources (ALB, RDS, SQS, DNS) not yet on the diagram. Save discovered endpoints with set_runtime_config, add missing cloud/monitoring nodes with upsert_node/upsert_edge, and summarize findings with append_notes.`;
+    await sendChat();
+    await loadRuntimeConfig();
+    await loadLiveTelemetry();
+  }
+
   async function loadGeneratedArtifact(target = genTarget) {
     genTarget = target;
     genLoading = true;
@@ -3371,9 +3383,16 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
             <strong style="font-size:12px;">MCP Discovery Connectors ({integStatus.mcp_servers?.length || 0} detected)</strong>
-            {#if integStatus.mcp_config_paths?.length}
-              <span style="font-size:10.5px;color:var(--muted);font-family:var(--mono);">{integStatus.mcp_config_paths[0]}</span>
-            {/if}
+            <div style="display:flex;align-items:center;gap:6px;">
+              {#if integStatus.mcp_servers?.length && integStatus.active_agent !== 'none' && !readOnly}
+                <button class="active" style="padding:3px 9px;font-size:11px;" onclick={discoverViaMCP}>
+                  Discover via MCP &rarr;
+                </button>
+              {/if}
+              {#if integStatus.mcp_config_paths?.length}
+                <span style="font-size:10.5px;color:var(--muted);font-family:var(--mono);">{integStatus.mcp_config_paths[0]}</span>
+              {/if}
+            </div>
           </div>
           {#if integStatus.mcp_servers?.length}
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
