@@ -1423,8 +1423,8 @@
       <button disabled={busy === 'all' || readOnly} onclick={() => triggerVerify('')} title="Verify all tracked gaps">
         {busy === 'all' ? 'Verifying...' : 'Verify'}
       </button>
-      <button class={drawerOpen ? 'active' : ''} onclick={() => (drawerOpen = !drawerOpen)} title="Toggle right panel">
-        Panel
+      <button class={drawerOpen ? 'active' : ''} onclick={() => (drawerOpen = !drawerOpen)} title={drawerOpen ? 'Hide right sidebar' : 'Show right sidebar'}>
+        {drawerOpen ? 'Hide Sidebar' : 'Show Sidebar'}
       </button>
     </div>
   </header>
@@ -1813,6 +1813,13 @@
         </button>
         <button class={drawerTab === 'gaps' ? 'active' : ''} onclick={() => (drawerTab = 'gaps')}>
           Gaps ({filteredGaps.length})
+        </button>
+        <button
+          style="flex:0 0 auto;padding:4px 9px;"
+          onclick={() => (drawerOpen = false)}
+          title="Hide right sidebar"
+        >
+          &raquo;
         </button>
       </div>
 
