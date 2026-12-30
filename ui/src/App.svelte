@@ -2005,25 +2005,15 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
           {/if}
 
           {#if selectedGap}
-            <div class="card">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <strong>{selectedGap.title}</strong>
+            <div class="card" style="border-color:var(--app);background:var(--surface-2);">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <span style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;color:var(--app);font-weight:700;">Selected Gap Details</span>
                 <button onclick={() => (selectedGapId = null)}>Close</button>
               </div>
-              <div style="font-size:11px;color:var(--muted);margin-top:3px;">{selectedGap.id}</div>
+              <div style="font-weight:700;margin-top:4px;">{selectedGap.title}</div>
+              <div style="font-size:11px;color:var(--muted);margin-top:2px;">{selectedGap.id}</div>
 
-              {#if selectedGap.status === 'needs_human' && selectedGap.recommendation}
-                <div style="margin-top:8px;">
-                  <span class="pill warn">Human Handoff &rarr; {selectedGap.recommendation.target_team}</span>
-                  <p style="margin:6px 0 4px;"><strong>Impact:</strong> {selectedGap.recommendation.impact}</p>
-                  <pre class="code">{selectedGap.recommendation.exact_action}</pre>
-                </div>
-              {:else if selectedGap.verification_receipt}
-                <div style="margin-top:8px;">
-                  <span class="pill ok">Runtime Verification Receipt</span>
-                  <pre class="code">{JSON.stringify(selectedGap.verification_receipt, null, 2)}</pre>
-                </div>
-              {:else if selectedGap.pr_url}
+              {#if selectedGap.pr_url}
                 <div style="margin-top:8px;">
                   {#if selectedGap.pr_url.startsWith('branch:')}
                     <span class="pill ok">Local Branch Fix Ready</span>
@@ -2033,9 +2023,28 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
                     <pre class="code" style="margin-top:5px;">git diff HEAD..{selectedGap.pr_url.slice(7)}
 git merge {selectedGap.pr_url.slice(7)}</pre>
                   {:else}
-                    <span class="pill warn">Draft PR:</span>
-                    <a href={selectedGap.pr_url} target="_blank" rel="noreferrer" style="color:var(--app);">{selectedGap.pr_url}</a>
+                    <span class="pill ok">Pull Request:</span>
+                    <a href={selectedGap.pr_url} target="_blank" rel="noreferrer" style="color:var(--app);margin-left:4px;word-break:break-all;">{selectedGap.pr_url}</a>
                   {/if}
+                </div>
+              {/if}
+
+              {#if selectedGap.status === 'needs_human' && selectedGap.recommendation}
+                <div style="margin-top:8px;">
+                  <span class="pill warn">Human Handoff &rarr; {selectedGap.recommendation.target_team}</span>
+                  <p style="margin:6px 0 4px;"><strong>Impact:</strong> {selectedGap.recommendation.impact}</p>
+                  <pre class="code">{selectedGap.recommendation.exact_action}</pre>
+                </div>
+              {/if}
+
+              {#if selectedGap.verification_receipt}
+                <div style="margin-top:8px;">
+                  {#if selectedGap.verification_receipt.status === 'pass'}
+                    <span class="pill ok">Runtime Verification Receipt (Pass)</span>
+                  {:else}
+                    <span class="pill danger">Last Runtime Check (Failed)</span>
+                  {/if}
+                  <pre class="code" style="margin-top:5px;">{JSON.stringify(selectedGap.verification_receipt, null, 2)}</pre>
                 </div>
               {/if}
             </div>
