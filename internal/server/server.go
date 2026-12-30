@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bismigel/o11y-blueprint/internal/chat"
+	"github.com/bismigel/o11y-blueprint/internal/generate"
 	"github.com/bismigel/o11y-blueprint/internal/integrations"
 	"github.com/bismigel/o11y-blueprint/internal/model"
 	"github.com/bismigel/o11y-blueprint/internal/probes"
@@ -66,6 +67,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/gaps", s.handleGaps)
 	mux.HandleFunc("GET /api/gaps/diff", s.handleGapDiff)
 	mux.HandleFunc("GET /api/export/markdown", s.handleExportMarkdown)
+	mux.HandleFunc("GET /api/generate", s.handleGenerate)
 	mux.HandleFunc("POST /api/fix", s.guardWrite(s.handleFix))
 	mux.HandleFunc("POST /api/fix/stream", s.guardWrite(s.handleFixStream))
 	mux.HandleFunc("POST /api/gaps/open-pr", s.guardWrite(s.handleOpenPR))
@@ -73,7 +75,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/gaps/discard-branch", s.guardWrite(s.handleDiscardBranch))
 	mux.HandleFunc("POST /api/verify", s.guardWrite(s.handleVerify))
 	mux.HandleFunc("GET /api/runtime/config", s.handleGetRuntimeConfig)
+	mux.HandleFunc("POST /api/runtime/config", s.guardWrite(s.handleSaveRuntimeConfig))
 	mux.HandleFunc("POST /api/runtime/sync", s.guardWrite(s.handleSyncRuntime))
+	mux.HandleFunc("GET /api/telemetry/live", s.handleLiveTelemetry)
 	mux.HandleFunc("GET /api/projects", s.handleListProjects)
 	mux.HandleFunc("POST /api/projects", s.guardWrite(s.handleCreateProject))
 	mux.HandleFunc("POST /api/projects/wizard", s.guardWrite(s.handleProjectWizard))
@@ -268,6 +272,25 @@ func (s *Server) handleExportMarkdown(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(b.String()))
+}
+
+func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
+	target := strings.TrimSpace(r.URL.Query().Get("target"))
+	if target == "" {
+		target = "prom"
+	}
+	bp, err := s.Store.LoadBlueprint(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	bp.Score = scorer.Calculate(bp)
+	art, err := generate.Generate(bp, target)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, art)
 }
 
 func (s *Server) activeRepoPath(ctx context.Context) string {
@@ -752,6 +775,9 @@ func (s *Server) handleProjectWizard(w http.ResponseWriter, r *http.Request) {
 		PromURL      string   `json:"prom_url"`
 		LogsURL      string   `json:"logs_url"`
 		TracesURL    string   `json:"traces_url"`
+		AlertsURL    string   `json:"alerts_url"`
+		GrafanaURL   string   `json:"grafana_url"`
+		DatadogSite  string   `json:"datadog_site"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Name) == "" {
 		writeErr(w, http.StatusBadRequest, "project name is required")
@@ -777,16 +803,25 @@ func (s *Server) handleProjectWizard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.K8sNamespace != "" {
-		_ = s.Store.SetMeta(ctx, "runtime_namespace", strings.TrimSpace(body.K8sNamespace))
+		_ = s.Store.SetMeta(ctx, "k8s_namespace", strings.TrimSpace(body.K8sNamespace))
 	}
 	if body.PromURL != "" {
-		_ = s.Store.SetMeta(ctx, "runtime_prom_url", strings.TrimSpace(body.PromURL))
+		_ = s.Store.SetMeta(ctx, "prom_url", strings.TrimSpace(body.PromURL))
 	}
 	if body.LogsURL != "" {
-		_ = s.Store.SetMeta(ctx, "runtime_logs_url", strings.TrimSpace(body.LogsURL))
+		_ = s.Store.SetMeta(ctx, "logs_url", strings.TrimSpace(body.LogsURL))
 	}
 	if body.TracesURL != "" {
-		_ = s.Store.SetMeta(ctx, "runtime_traces_url", strings.TrimSpace(body.TracesURL))
+		_ = s.Store.SetMeta(ctx, "traces_url", strings.TrimSpace(body.TracesURL))
+	}
+	if body.AlertsURL != "" {
+		_ = s.Store.SetMeta(ctx, "alerts_url", strings.TrimSpace(body.AlertsURL))
+	}
+	if body.GrafanaURL != "" {
+		_ = s.Store.SetMeta(ctx, "grafana_url", strings.TrimSpace(body.GrafanaURL))
+	}
+	if body.DatadogSite != "" {
+		_ = s.Store.SetMeta(ctx, "datadog_site", strings.TrimSpace(body.DatadogSite))
 	}
 
 	cloneRoot := filepath.Join(os.TempDir(), "o11y-blueprint-repos", p.ID)
@@ -1153,9 +1188,17 @@ func (s *Server) handleGetRuntimeConfig(w http.ResponseWriter, r *http.Request) 
 	promURL, _ := s.Store.GetMeta(ctx, "prom_url")
 	logsURL, _ := s.Store.GetMeta(ctx, "logs_url")
 	tracesURL, _ := s.Store.GetMeta(ctx, "traces_url")
+	alertsURL, _ := s.Store.GetMeta(ctx, "alerts_url")
+	grafanaURL, _ := s.Store.GetMeta(ctx, "grafana_url")
+	grafanaDashRaw, _ := s.Store.GetMeta(ctx, "grafana_dashboards")
+	datadogSite, _ := s.Store.GetMeta(ctx, "datadog_site")
 	k8sCtx, _ := s.Store.GetMeta(ctx, "k8s_context")
 	k8sDump, _ := s.Store.GetMeta(ctx, "k8s_dump")
 	promTargets, _ := s.Store.GetMeta(ctx, "prom_targets")
+	var grafanaDash map[string]string
+	if grafanaDashRaw != "" {
+		_ = json.Unmarshal([]byte(grafanaDashRaw), &grafanaDash)
+	}
 	if ns == "" {
 		if bp, err := s.Store.LoadBlueprint(ctx); err == nil {
 			for _, n := range bp.Nodes {
@@ -1167,14 +1210,94 @@ func (s *Server) handleGetRuntimeConfig(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"k8s_namespace": ns,
-		"prom_url":      promURL,
-		"logs_url":      logsURL,
-		"traces_url":    tracesURL,
-		"k8s_context":   k8sCtx,
-		"k8s_dump":      k8sDump,
-		"prom_targets":  promTargets,
+		"k8s_namespace":      ns,
+		"prom_url":           promURL,
+		"logs_url":           logsURL,
+		"traces_url":         tracesURL,
+		"alerts_url":         alertsURL,
+		"grafana_url":        grafanaURL,
+		"grafana_dashboards": grafanaDash,
+		"datadog_site":       datadogSite,
+		"k8s_context":        k8sCtx,
+		"k8s_dump":           k8sDump,
+		"prom_targets":       promTargets,
 	})
+}
+
+func (s *Server) handleSaveRuntimeConfig(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var body struct {
+		Namespace         *string           `json:"k8s_namespace"`
+		PromURL           *string           `json:"prom_url"`
+		LogsURL           *string           `json:"logs_url"`
+		TracesURL         *string           `json:"traces_url"`
+		AlertsURL         *string           `json:"alerts_url"`
+		GrafanaURL        *string           `json:"grafana_url"`
+		GrafanaDashboards map[string]string `json:"grafana_dashboards"`
+		DatadogSite       *string           `json:"datadog_site"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if body.Namespace != nil {
+		_ = s.Store.SetMeta(ctx, "k8s_namespace", strings.TrimSpace(*body.Namespace))
+	}
+	if body.PromURL != nil {
+		_ = s.Store.SetMeta(ctx, "prom_url", strings.TrimSpace(*body.PromURL))
+	}
+	if body.LogsURL != nil {
+		_ = s.Store.SetMeta(ctx, "logs_url", strings.TrimSpace(*body.LogsURL))
+	}
+	if body.TracesURL != nil {
+		_ = s.Store.SetMeta(ctx, "traces_url", strings.TrimSpace(*body.TracesURL))
+	}
+	if body.AlertsURL != nil {
+		_ = s.Store.SetMeta(ctx, "alerts_url", strings.TrimSpace(*body.AlertsURL))
+	}
+	if body.GrafanaURL != nil {
+		_ = s.Store.SetMeta(ctx, "grafana_url", strings.TrimSpace(*body.GrafanaURL))
+	}
+	if body.GrafanaDashboards != nil {
+		if b, err := json.Marshal(body.GrafanaDashboards); err == nil {
+			_ = s.Store.SetMeta(ctx, "grafana_dashboards", string(b))
+		}
+	}
+	if body.DatadogSite != nil {
+		_ = s.Store.SetMeta(ctx, "datadog_site", strings.TrimSpace(*body.DatadogSite))
+	}
+	if active, err := s.Store.ActiveProject(ctx); err == nil && active != nil {
+		_ = s.Store.SaveProjectState(ctx, active.ID)
+	}
+	s.handleGetRuntimeConfig(w, r)
+}
+
+func (s *Server) handleLiveTelemetry(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	bp, err := s.Store.LoadBlueprint(ctx)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	promURL, _ := s.Store.GetMeta(ctx, "prom_url")
+	alertsURL, _ := s.Store.GetMeta(ctx, "alerts_url")
+	grafanaURL, _ := s.Store.GetMeta(ctx, "grafana_url")
+	grafanaDashRaw, _ := s.Store.GetMeta(ctx, "grafana_dashboards")
+	datadogSite, _ := s.Store.GetMeta(ctx, "datadog_site")
+	ns, _ := s.Store.GetMeta(ctx, "k8s_namespace")
+	var grafanaDash map[string]string
+	if grafanaDashRaw != "" {
+		_ = json.Unmarshal([]byte(grafanaDashRaw), &grafanaDash)
+	}
+	snap := verify.FetchLiveTelemetry(ctx, bp, verify.TelemetryOptions{
+		PromURL:           promURL,
+		AlertsURL:         alertsURL,
+		GrafanaURL:        grafanaURL,
+		GrafanaDashboards: grafanaDash,
+		DatadogSite:       datadogSite,
+		Namespace:         ns,
+	})
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) handleSyncRuntime(w http.ResponseWriter, r *http.Request) {

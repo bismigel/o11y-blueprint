@@ -8,6 +8,10 @@
   let showProjectModal = $state(false);
   let showWizardModal = $state(false);
   let showIntegrationsModal = $state(false);
+  let showGenerateModal = $state(false);
+  let genTarget = $state('prom'); // prom | grafana | datadog
+  let genArtifact = $state(null);
+  let genLoading = $state(false);
   let wizardStep = $state(1);
   let wizName = $state('');
   let wizStack = $state('VictoriaMetrics + Grafana');
@@ -19,6 +23,9 @@
   let wizPromURL = $state('');
   let wizLogsURL = $state('');
   let wizTracesURL = $state('');
+  let wizAlertsURL = $state('');
+  let wizGrafanaURL = $state('');
+  let wizDatadogSite = $state('');
   let integStatus = $state(null);
   let integTargetStack = $state('');
   let integTestResults = $state({});
@@ -91,7 +98,11 @@
   let runtimePromURL = $state('');
   let runtimeLogsURL = $state('');
   let runtimeTracesURL = $state('');
+  let runtimeAlertsURL = $state('');
+  let runtimeGrafanaURL = $state('');
+  let runtimeDatadogSite = $state('');
   let runtimeSyncMsg = $state('');
+  let liveTelemetry = $state(null);
   let showTelemetryFlow = $state(false);
   let blastNodeId = $state('');
 
@@ -224,7 +235,42 @@
       if (d.prom_url) runtimePromURL = d.prom_url;
       if (d.logs_url) runtimeLogsURL = d.logs_url;
       if (d.traces_url) runtimeTracesURL = d.traces_url;
+      runtimeAlertsURL = d.alerts_url || '';
+      runtimeGrafanaURL = d.grafana_url || '';
+      runtimeDatadogSite = d.datadog_site || '';
     } catch {}
+  }
+
+  async function loadLiveTelemetry() {
+    if (isOfflineHydrated()) return;
+    try {
+      const res = await fetch('/api/telemetry/live');
+      if (!res.ok) return;
+      liveTelemetry = await res.json();
+    } catch {}
+  }
+
+  async function saveMonitoringLinks() {
+    if (readOnly) { notify('Read-only mode enabled'); return; }
+    busy = 'links';
+    try {
+      const res = await fetch('/api/runtime/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          alerts_url: runtimeAlertsURL.trim(),
+          grafana_url: runtimeGrafanaURL.trim(),
+          datadog_site: runtimeDatadogSite.trim(),
+        }),
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      await loadLiveTelemetry();
+      notify('Saved monitoring links & refreshed live telemetry');
+    } catch (e) {
+      notify('Save failed: ' + e.message);
+    } finally {
+      busy = '';
+    }
   }
 
   async function syncRuntime() {
@@ -297,6 +343,9 @@
     wizPromURL = '';
     wizLogsURL = '';
     wizTracesURL = '';
+    wizAlertsURL = '';
+    wizGrafanaURL = '';
+    wizDatadogSite = '';
     loadIntegrations();
     showWizardModal = true;
   }
@@ -304,6 +353,61 @@
   function openIntegrations() {
     loadIntegrations();
     showIntegrationsModal = true;
+  }
+
+  async function discoverViaMCP() {
+    if (readOnly) { notify('Read-only mode enabled'); return; }
+    const mcps = (integStatus?.mcp_servers || []).map((m) => `${m.name} (${m.category})`).join(', ');
+    showIntegrationsModal = false;
+    drawerOpen = true;
+    drawerTab = 'chat';
+    chatInput = `Using read-only queries on my configured MCP servers (${mcps || 'Datadog/Grafana/AWS/GCP'}) and attached repos, discover existing monitoring setup for "${project?.name || blueprint?.project || 'this project'}": find Grafana URL & dashboard UIDs, Prometheus/VictoriaMetrics/vmalert URLs, Datadog site/monitors, and any cloud infra/network resources (ALB, RDS, SQS, DNS) not yet on the diagram. Save discovered endpoints with set_runtime_config, add missing cloud/monitoring nodes with upsert_node/upsert_edge, and summarize findings with append_notes.`;
+    await sendChat();
+    await loadRuntimeConfig();
+    await loadLiveTelemetry();
+  }
+
+  async function loadGeneratedArtifact(target = genTarget) {
+    genTarget = target;
+    genLoading = true;
+    genArtifact = null;
+    try {
+      if (isOfflineHydrated()) {
+        genArtifact = {
+          target,
+          filename: `o11y-${blueprint?.project || 'service'}.${target === 'prom' ? 'yaml' : 'json'}`,
+          format: target === 'prom' ? 'yaml' : 'json',
+          summary: 'Run `o11y-blueprint generate --target ' + target + '` locally with the CLI to export full files.',
+          content: `# Offline demo mode — run locally:\no11y-blueprint generate --target ${target} --out ./o11y-generated\n`,
+        };
+        return;
+      }
+      const res = await fetch('/api/generate?target=' + encodeURIComponent(target));
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      genArtifact = d;
+    } catch (e) {
+      notify('Generate failed: ' + e.message);
+    } finally {
+      genLoading = false;
+    }
+  }
+
+  function openGenerateModal() {
+    showGenerateModal = true;
+    loadGeneratedArtifact(genTarget);
+  }
+
+  function downloadGeneratedArtifact() {
+    if (!genArtifact?.content) return;
+    const blob = new Blob([genArtifact.content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = genArtifact.filename || 'o11y-generated.txt';
+    a.click();
+    URL.revokeObjectURL(url);
+    notify(`Downloaded ${a.download}`);
   }
 
   function toggleWizMCP(name) {
@@ -361,6 +465,9 @@
           prom_url: wizPromURL.trim(),
           logs_url: wizLogsURL.trim(),
           traces_url: wizTracesURL.trim(),
+          alerts_url: wizAlertsURL.trim(),
+          grafana_url: wizGrafanaURL.trim(),
+          datadog_site: wizDatadogSite.trim(),
         }),
       });
       const d = await res.json().catch(() => ({}));
@@ -377,6 +484,7 @@
       activeLayer = 'overview';
       notify(`Created & mapped project "${wizName.trim()}"`);
       await loadRuntimeConfig();
+      await loadLiveTelemetry();
     } catch (e) {
       notify('Project wizard failed: ' + e.message);
     } finally {
@@ -413,6 +521,7 @@
       loadModels();
       loadRuntimeConfig();
       loadIntegrations();
+      loadLiveTelemetry();
     }
   });
 
@@ -1709,6 +1818,8 @@
             chatMessages = d.messages || chatMessages;
             if (d.applied_actions?.length) {
               notify(`Applied ${d.applied_actions.length} diagram/project update(s)`);
+              loadRuntimeConfig();
+              loadLiveTelemetry();
             }
           }
           if (chatScrollEl) chatScrollEl.scrollTop = chatScrollEl.scrollHeight;
@@ -1810,6 +1921,10 @@
       <button class="nav-item" onclick={openIntegrations} title="Integrations & Agent Settings">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5v3M10 2.5v3M4 5.5h8v2a4 4 0 0 1-8 0v-2ZM8 11.5V14" /></svg>
         {#if !navCollapsed}<span class="nav-label">Integrations</span>{/if}
+      </button>
+      <button class="nav-item" onclick={openGenerateModal} title="Generate Alerts & Dashboards">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12.5h11M4 10V7M8 10V4M12 10V5.5" /></svg>
+        {#if !navCollapsed}<span class="nav-label">Alerts &amp; Dashboards</span>{/if}
       </button>
     </div>
 
@@ -2209,6 +2324,18 @@
               {#if n.host_placement}
                 <span>@ {n.host_placement}</span>
               {/if}
+              {#if liveTelemetry?.by_node?.[n.id]}
+                {@const nt = liveTelemetry.by_node[n.id]}
+                {#if nt.cpu_percent != null}
+                  <span class="pill {nt.cpu_percent > 85 ? 'danger' : nt.cpu_percent > 65 ? 'warn' : 'ok'}" style="font-family:var(--mono);">
+                    CPU {nt.cpu_percent}%{#if nt.mem_percent != null} · Mem {nt.mem_percent}%{/if}
+                  </span>
+                {:else if nt.cpu_millicores != null || nt.mem_mib != null}
+                  <span class="pill ok" style="font-family:var(--mono);">
+                    {#if nt.cpu_millicores != null}{nt.cpu_millicores}m{/if}{#if nt.cpu_millicores != null && nt.mem_mib != null} · {/if}{#if nt.mem_mib != null}{Math.round(nt.mem_mib)}Mi{/if}
+                  </span>
+                {/if}
+              {/if}
             </div>
           </div>
         {/each}
@@ -2456,6 +2583,56 @@
                 {/if}
               </div>
             </div>
+
+            {#if liveTelemetry?.by_node?.[selectedNode.id]}
+              {@const nt = liveTelemetry.by_node[selectedNode.id]}
+              <div class="card" style="border-color:var(--brand-border);">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                  <strong style="font-size:12px;">Live Telemetry &amp; Monitoring</strong>
+                  <button style="padding:2px 7px;font-size:10.5px;" onclick={loadLiveTelemetry}>Refresh</button>
+                </div>
+                {#if nt.cpu_percent != null || nt.mem_percent != null}
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+                    {#if nt.cpu_percent != null}
+                      <span class="pill {nt.cpu_percent > 85 ? 'danger' : nt.cpu_percent > 65 ? 'warn' : 'ok'}" style="font-family:var(--mono);">CPU: {nt.cpu_percent}%</span>
+                    {/if}
+                    {#if nt.mem_percent != null}
+                      <span class="pill {nt.mem_percent > 85 ? 'danger' : nt.mem_percent > 70 ? 'warn' : 'ok'}" style="font-family:var(--mono);">Memory: {nt.mem_percent}%</span>
+                    {/if}
+                  </div>
+                {/if}
+                {#if nt.cpu_millicores != null || nt.mem_mib != null}
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+                    {#if nt.cpu_millicores != null}
+                      <span class="pill ok" style="font-family:var(--mono);">Pod CPU: {nt.cpu_millicores}m</span>
+                    {/if}
+                    {#if nt.mem_mib != null}
+                      <span class="pill ok" style="font-family:var(--mono);">Pod Mem: {Math.round(nt.mem_mib)} MiB</span>
+                    {/if}
+                  </div>
+                {/if}
+                {#if nt.existing_alerts?.length}
+                  <div style="margin-top:8px;">
+                    <div style="font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em;font-weight:700;">Existing Alert Rules ({nt.existing_alerts.length})</div>
+                    <div style="display:flex;flex-direction:column;gap:4px;margin-top:4px;">
+                      {#each nt.existing_alerts as al (al.name)}
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;">
+                          <span style="font-family:var(--mono);word-break:break-all;">{al.name}</span>
+                          <span class="pill {al.state === 'firing' ? 'danger' : al.state === 'pending' ? 'warn' : 'ok'}">{al.state === 'firing' ? 'FIRING' : 'OK'}</span>
+                        </div>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
+                {#if nt.links?.length}
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+                    {#each nt.links as lnk (lnk.url)}
+                      <a class="btn-link compact" href={lnk.url} target="_blank" rel="noreferrer">{lnk.label} &#8599;</a>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
 
             {#if selectedNode.runtime_type === 'collector'}
               <div class="card">
@@ -3057,9 +3234,12 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
           <strong style="font-size:12px;">Read-Only Runtime Endpoints (Optional — skip to start with static discovery)</strong>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;">
             <input placeholder="K8s namespace (e.g. prod)" bind:value={wizK8sNs} />
-            <input placeholder="Metrics URL (http://... or k8s://ns/svc:port)" bind:value={wizPromURL} />
+            <input placeholder="Metrics URL (Prometheus / VictoriaMetrics)" bind:value={wizPromURL} />
             <input placeholder="Logs URL (VictoriaLogs / Loki)" bind:value={wizLogsURL} />
             <input placeholder="Traces URL (VictoriaTraces / Jaeger)" bind:value={wizTracesURL} />
+            <input placeholder="Alerts URL (vmalert / Prom rules)" bind:value={wizAlertsURL} />
+            <input placeholder="Grafana Browser URL (https://...)" bind:value={wizGrafanaURL} />
+            <input placeholder="Datadog Site (e.g. datadoghq.com)" bind:value={wizDatadogSite} />
           </div>
         </div>
 
@@ -3205,9 +3385,16 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
             <strong style="font-size:12px;">MCP Discovery Connectors ({integStatus.mcp_servers?.length || 0} detected)</strong>
-            {#if integStatus.mcp_config_paths?.length}
-              <span style="font-size:10.5px;color:var(--muted);font-family:var(--mono);">{integStatus.mcp_config_paths[0]}</span>
-            {/if}
+            <div style="display:flex;align-items:center;gap:6px;">
+              {#if integStatus.mcp_servers?.length && integStatus.active_agent !== 'none' && !readOnly}
+                <button class="active" style="padding:3px 9px;font-size:11px;" onclick={discoverViaMCP}>
+                  Discover via MCP &rarr;
+                </button>
+              {/if}
+              {#if integStatus.mcp_config_paths?.length}
+                <span style="font-size:10.5px;color:var(--muted);font-family:var(--mono);">{integStatus.mcp_config_paths[0]}</span>
+              {/if}
+            </div>
           </div>
           {#if integStatus.mcp_servers?.length}
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
@@ -3234,6 +3421,52 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
         </div>
       {:else}
         <div class="card" style="color:var(--muted);font-size:12px;">Loading environment &amp; integration status...</div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+{#if showGenerateModal}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div class="modal-backdrop" onclick={() => (showGenerateModal = false)}>
+    <div class="modal modal-wide" onclick={(e) => e.stopPropagation()}>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div>
+          <strong style="font-size:15px;">Generate Alerts &amp; Dashboards (OTel-First)</strong>
+          <div style="font-size:11px;color:var(--muted);">Derived directly from your discovered services, user journeys, workloads, and ingress endpoints.</div>
+        </div>
+        <button onclick={() => (showGenerateModal = false)}>Close</button>
+      </div>
+
+      <div class="wizard-steps">
+        <button class={genTarget === 'prom' ? 'wizard-step active' : 'wizard-step'} onclick={() => loadGeneratedArtifact('prom')}>
+          Prometheus / VictoriaMetrics Alerts
+        </button>
+        <button class={genTarget === 'grafana' ? 'wizard-step active' : 'wizard-step'} onclick={() => loadGeneratedArtifact('grafana')}>
+          Grafana Dashboard JSON
+        </button>
+        <button class={genTarget === 'datadog' ? 'wizard-step active' : 'wizard-step'} onclick={() => loadGeneratedArtifact('datadog')}>
+          Datadog Monitors &amp; Dashboard
+        </button>
+      </div>
+
+      {#if genLoading}
+        <div class="card" style="font-size:12px;color:var(--muted);">Generating {genTarget} bundle...</div>
+      {:else if genArtifact}
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:12px;font-family:var(--mono);">{genArtifact.filename}</strong>
+              <div style="font-size:11px;color:var(--muted);margin-top:2px;">{genArtifact.summary}</div>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button onclick={() => copyText(genArtifact.content, genArtifact.filename)}>Copy</button>
+              <button class="active" onclick={downloadGeneratedArtifact}>Download {genArtifact.format.toUpperCase()}</button>
+            </div>
+          </div>
+          <pre class="code" style="margin-top:10px;max-height:420px;overflow:auto;">{genArtifact.content}</pre>
+        </div>
       {/if}
     </div>
   </div>
@@ -3291,6 +3524,14 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
             <input style="flex:1;" placeholder="Traces: k8s://observability/victoria-traces:10428" bind:value={runtimeTracesURL} />
             <button disabled={busy === 'sync' || (!runtimeNs.trim() && !runtimePromURL.trim() && !runtimeLogsURL.trim() && !runtimeTracesURL.trim())} onclick={syncRuntime}>
               {busy === 'sync' ? 'Syncing...' : 'Sync & Verify'}
+            </button>
+          </div>
+          <div style="display:flex;gap:6px;margin-top:4px;">
+            <input style="flex:1;" placeholder="Alerts/vmalert: k8s://monitoring/vmalert:8880" bind:value={runtimeAlertsURL} />
+            <input style="flex:1;" placeholder="Grafana URL: https://grafana.example.com" bind:value={runtimeGrafanaURL} />
+            <input style="width:130px;" placeholder="Datadog site" bind:value={runtimeDatadogSite} />
+            <button disabled={busy === 'links'} onclick={saveMonitoringLinks}>
+              {busy === 'links' ? 'Saving...' : 'Save Links'}
             </button>
           </div>
         </div>

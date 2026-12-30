@@ -29,7 +29,7 @@ Emit any combination of these structured actions in the `actions` array — the 
 - `append_notes`: `{ "type": "append_notes", "notes": "New architecture or team ownership fact to remember" }`
 - `update_notes`: `{ "type": "update_notes", "notes": "Full replacement project context notes" }`
 - `set_target_stack`: `{ "type": "set_target_stack", "target_stack": "VictoriaMetrics + Grafana | Prometheus + Grafana | Datadog" }`
-- `set_runtime_config`: `{ "type": "set_runtime_config", "k8s_namespace": "prod", "prom_url": "...", "logs_url": "...", "traces_url": "..." }`
+- `set_runtime_config`: `{ "type": "set_runtime_config", "k8s_namespace": "prod", "prom_url": "...", "logs_url": "...", "traces_url": "...", "alerts_url": "...", "grafana_url": "https://grafana.example.com", "grafana_dashboards": { "host": "overview", "service": "svc-slo", "alerts": "alerts" }, "datadog_site": "datadoghq.com" }`
 - `trigger_probe`: `{ "type": "trigger_probe", "deep_pi": false }`
 - `trigger_verify`: `{ "type": "trigger_verify", "gap_id": "" }`
 - `trigger_fix`: `{ "type": "trigger_fix", "gap_id": "app:checkout-api:trace_enabled" }`

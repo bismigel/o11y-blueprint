@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/bismigel/o11y-blueprint/internal/generate"
 	"github.com/bismigel/o11y-blueprint/internal/graph"
 	"github.com/bismigel/o11y-blueprint/internal/model"
 	"github.com/bismigel/o11y-blueprint/internal/probes"
@@ -48,6 +49,8 @@ func main() {
 		err = cmdScore(os.Args[2:])
 	case "export":
 		err = cmdExport(os.Args[2:])
+	case "generate":
+		err = cmdGenerate(os.Args[2:])
 	case "serve":
 		err = cmdServe(os.Args[2:])
 	case "-h", "--help", "help":
@@ -73,7 +76,8 @@ Usage:
   o11y-blueprint fix <gap_id> [--repo .] [--db ...]
   o11y-blueprint verify [gap_id | --all] [--k8s-dump ...] [--prom-targets ...] [--prom-url ...] [--target ...] [--db ...]
   o11y-blueprint score [--db ...]
-  o11y-blueprint export [--html <path>] [--md <path>] [--db ...]
+  o11y-blueprint export [--html <path>] [--md <path>] [--bundle name=db] [--db ...]
+  o11y-blueprint generate [--target prom|grafana|datadog|all] [--out ./o11y-generated] [--db ...]
   o11y-blueprint serve [--port 4173] [--db ...]`)
 }
 
@@ -527,6 +531,55 @@ func writeNodeSection(b *strings.Builder, title string, nodes []model.Node, laye
 		b.WriteString("- None discovered\n")
 	}
 	b.WriteString("\n")
+}
+
+func cmdGenerate(args []string) error {
+	fs := flag.NewFlagSet("generate", flag.ContinueOnError)
+	var target, outDir, dbPath string
+	fs.StringVar(&target, "target", "all", "Target format: prom | grafana | datadog | all")
+	fs.StringVar(&outDir, "out", "", "Output directory (empty prints to stdout for single target, or writes ./o11y-generated for all)")
+	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	bp, err := st.LoadBlueprint(ctx)
+	if err != nil {
+		return err
+	}
+	bp.Score = scorer.Calculate(bp)
+
+	targets := []string{target}
+	if strings.EqualFold(strings.TrimSpace(target), "all") {
+		targets = []string{"prom", "grafana", "datadog"}
+		if outDir == "" {
+			outDir = "./o11y-generated"
+		}
+	}
+
+	for _, t := range targets {
+		art, err := generate.Generate(bp, t)
+		if err != nil {
+			return err
+		}
+		if outDir == "" {
+			fmt.Print(art.Content)
+			continue
+		}
+		dest := filepath.Join(outDir, art.Filename)
+		if err := writeFileMkdirAll(dest, []byte(art.Content)); err != nil {
+			return err
+		}
+		fmt.Printf("Generated %s (%s)\n", dest, art.Summary)
+	}
+	return nil
 }
 
 func cmdServe(args []string) error {
