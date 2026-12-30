@@ -1034,6 +1034,12 @@
   const selectedNode = $derived(selectedNodeId ? allNodes.find((n) => n.id === selectedNodeId) : null);
   const selectedEdge = $derived(selectedEdgeId ? allEdges.find((e) => e.id === selectedEdgeId) : null);
   const selectedGap = $derived(selectedGapId ? allGaps.find((g) => g.id === selectedGapId) : null);
+  const selectedNodeOpenGaps = $derived(
+    selectedNode ? (gapsByTarget.get(selectedNode.id) || []).filter((g) => g.status !== 'resolved') : []
+  );
+  const selectedNodeResolvedGaps = $derived(
+    selectedNode ? (gapsByTarget.get(selectedNode.id) || []).filter((g) => g.status === 'resolved') : []
+  );
 
   function edgeHasOpenGap(e) {
     const gs = gapsByTarget.get(e.id) || [];
@@ -2548,28 +2554,39 @@
           </div>
         {:else if drawerTab === 'inspector'}
           {#if selectedNode}
+            <div class="insp-section-head">
+              <span>Identity &amp; Topology</span>
+              <span class="pill {selectedNode.layer}">{selectedNode.layer}</span>
+            </div>
             <div class="card">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <strong>{selectedNode.label}</strong>
-                <span class="pill {selectedNode.layer}">{selectedNode.layer}</span>
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">
+                <strong style="font-size:13.5px;">{selectedNode.label}</strong>
+                {#if selectedNode.spof}
+                  <span class="pill danger" title="Shared component backing multiple journeys with an open high/critical gap">SPOF</span>
+                {/if}
               </div>
-              <div style="color:var(--muted);font-size:11px;margin-top:4px;">
-                {selectedNode.id} · {selectedNode.kind} {selectedNode.platform ? `· ${selectedNode.platform}` : ''}
+              <div style="color:var(--muted);font-size:11px;margin-top:3px;font-family:var(--mono);word-break:break-all;">
+                {selectedNode.id}
               </div>
-              {#if selectedNode.ip || selectedNode.ports?.length}
-                <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
-                  {#if selectedNode.ip}<span class="pill" style="font-family:var(--mono);">IP: {selectedNode.ip}</span>{/if}
-                  {#if selectedNode.ports?.length}<span class="pill" style="font-family:var(--mono);">Ports: {selectedNode.ports.join(', ')}</span>{/if}
-                </div>
-              {/if}
+              <div style="margin-top:6px;display:flex;gap:5px;flex-wrap:wrap;">
+                {#if selectedNode.kind}<span class="pill">{selectedNode.kind}</span>{/if}
+                {#if selectedNode.platform}<span class="pill">{selectedNode.platform}</span>{/if}
+                {#if selectedNode.namespace}<span class="pill">ns: {selectedNode.namespace}</span>{/if}
+                {#if selectedNode.ip}<span class="pill" style="font-family:var(--mono);">{selectedNode.ip}</span>{/if}
+                {#if selectedNode.ports?.length}<span class="pill" style="font-family:var(--mono);">:{selectedNode.ports.join(', :')}</span>{/if}
+                {#if selectedNode.blast_radius > 0}<span class="pill warn">Blast: {selectedNode.blast_radius}</span>{/if}
+              </div>
               {#if selectedNode.host_placement}
-                <div style="margin-top:6px;font-size:12px;">Runs on server: <strong>{selectedNode.host_placement}</strong></div>
+                <div style="margin-top:6px;font-size:11.5px;">Runs on server: <strong>{selectedNode.host_placement}</strong></div>
               {/if}
               {#if selectedNode.runs_on?.length}
-                <div style="margin-top:4px;font-size:12px;">Linked infra: {selectedNode.runs_on.join(', ')}</div>
+                <div style="margin-top:4px;font-size:11.5px;color:var(--muted);">Linked infra: {selectedNode.runs_on.join(', ')}</div>
+              {/if}
+              {#if selectedNode.upstream_journeys?.length}
+                <div style="margin-top:4px;font-size:11.5px;color:var(--muted);">Journeys: {selectedNode.upstream_journeys.join(', ')}</div>
               {/if}
               {#if selectedNode.source_files?.length}
-                <div style="margin-top:4px;font-size:11px;color:var(--muted);">Source: {selectedNode.source_files[0]}</div>
+                <div style="margin-top:4px;font-size:10.5px;color:var(--muted);font-family:var(--mono);word-break:break-all;">{selectedNode.source_files[0]}</div>
               {/if}
               <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                 <button
@@ -2579,19 +2596,19 @@
                   {blastNodeId === selectedNode.id ? 'Clear Blast Radius' : 'Highlight Blast Radius'}
                 </button>
                 {#if blastNodeId === selectedNode.id && blastJourneys.length}
-                  <span class="pill danger">Impacts {blastJourneys.length} journey{blastJourneys.length > 1 ? 's' : ''}: {blastJourneys.map((j) => j.name).join(', ')}</span>
+                  <span class="pill danger">Impacts {blastJourneys.length} journey{blastJourneys.length > 1 ? 's' : ''}</span>
                 {/if}
               </div>
             </div>
 
             {#if liveTelemetry?.by_node?.[selectedNode.id]}
+              <div class="insp-section-head">
+                <span>Live Telemetry &amp; Links</span>
+                <button style="padding:1px 6px;font-size:10px;" onclick={loadLiveTelemetry}>Refresh</button>
+              </div>
               <div class="card" style="border-color:var(--brand-border);">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-                  <strong style="font-size:12px;">Live Telemetry &amp; Monitoring</strong>
-                  <button style="padding:2px 7px;font-size:10.5px;" onclick={loadLiveTelemetry}>Refresh</button>
-                </div>
                 {#if liveTelemetry.by_node[selectedNode.id].cpu_percent != null || liveTelemetry.by_node[selectedNode.id].mem_percent != null}
-                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
                     {#if liveTelemetry.by_node[selectedNode.id].cpu_percent != null}
                       <span class="pill {liveTelemetry.by_node[selectedNode.id].cpu_percent > 85 ? 'danger' : liveTelemetry.by_node[selectedNode.id].cpu_percent > 65 ? 'warn' : 'ok'}" style="font-family:var(--mono);">CPU: {liveTelemetry.by_node[selectedNode.id].cpu_percent}%</span>
                     {/if}
@@ -2601,7 +2618,7 @@
                   </div>
                 {/if}
                 {#if liveTelemetry.by_node[selectedNode.id].cpu_millicores != null || liveTelemetry.by_node[selectedNode.id].mem_mib != null}
-                  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
                     {#if liveTelemetry.by_node[selectedNode.id].cpu_millicores != null}
                       <span class="pill ok" style="font-family:var(--mono);">Pod CPU: {liveTelemetry.by_node[selectedNode.id].cpu_millicores}m</span>
                     {/if}
@@ -2612,7 +2629,7 @@
                 {/if}
                 {#if liveTelemetry.by_node[selectedNode.id].existing_alerts?.length}
                   <div style="margin-top:8px;">
-                    <div style="font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em;font-weight:700;">Existing Alert Rules ({liveTelemetry.by_node[selectedNode.id].existing_alerts.length})</div>
+                    <div style="font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em;font-weight:700;">Existing Alert Rules ({liveTelemetry.by_node[selectedNode.id].existing_alerts.length})</div>
                     <div style="display:flex;flex-direction:column;gap:4px;margin-top:4px;">
                       {#each liveTelemetry.by_node[selectedNode.id].existing_alerts as al (al.name)}
                         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;">
@@ -2633,23 +2650,24 @@
               </div>
             {/if}
 
+            <div class="insp-section-head">
+              <span>Observability Coverage (MELT)</span>
+            </div>
             {#if selectedNode.runtime_type === 'collector'}
               <div class="card">
-                <strong style="font-size:12px;">Observability Stack Component</strong>
-                <div style="margin-top:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                   <span class="pill ok">{selectedNode.obs?.evidence?.melt_component || 'Observability'}</span>
                   {#if selectedNode.namespace}<span class="pill">ns: {selectedNode.namespace}</span>{/if}
                 </div>
               </div>
             {:else}
               <div class="card">
-                <strong style="font-size:12px;">MELT Already In Place</strong>
                 {#if selectedNode.obs?.evidence?.otel_sampling === 'missing_sampling_ratio'}
-                  <div style="margin-top:6px;">
-                    <span class="pill warn">OTel wired without explicit sampling ratio — root spans may be silently dropped</span>
+                  <div style="margin-bottom:8px;">
+                    <span class="pill warn">OTel wired without explicit sampling ratio</span>
                   </div>
                 {/if}
-                <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+                <div style="display:flex;flex-direction:column;gap:6px;">
                   {#each ['M', 'E', 'L', 'T'] as k (k)}
                     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;font-size:11px;">
                       <div>
@@ -2665,18 +2683,45 @@
               </div>
             {/if}
 
-            {#each gapsByTarget.get(selectedNode.id) || [] as g (g.id)}
-              <div class="gap-card" onclick={() => { selectedGapId = g.id; drawerTab = 'gaps'; drawerOpen = true; }}>
-                <div style="display:flex;justify-content:space-between;gap:6px;">
-                  <strong>{g.title}</strong>
-                  <span class="pill {statusClass(g.status)}">{g.status}</span>
-                </div>
-                <div class="gap-actions">
-                  <button disabled={busy === g.id || readOnly} onclick={(e) => { e.stopPropagation(); triggerVerify(g.id); }}>Verify</button>
-                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={(e) => { e.stopPropagation(); openFixModal(g); }}>Try Agent Fix</button>
-                </div>
+            {#if selectedNodeOpenGaps.length > 0}
+              <div class="insp-section-head">
+                <span>Action Needed ({selectedNodeOpenGaps.length})</span>
               </div>
-            {/each}
+              {#each selectedNodeOpenGaps as g (g.id)}
+                <div class="gap-card" onclick={() => { selectedGapId = g.id; drawerTab = 'gaps'; drawerOpen = true; }}>
+                  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">
+                    <strong>{g.title}</strong>
+                    <span class="pill {statusClass(g.status)}">{g.status}</span>
+                  </div>
+                  <div class="gap-actions">
+                    <button disabled={busy === g.id || readOnly} onclick={(e) => { e.stopPropagation(); triggerVerify(g.id); }}>Verify</button>
+                    <button disabled={busy === 'fix:' + g.id || readOnly} onclick={(e) => { e.stopPropagation(); openFixModal(g); }}>Try Agent Fix</button>
+                  </div>
+                </div>
+              {/each}
+            {/if}
+
+            {#if selectedNodeResolvedGaps.length > 0}
+              <details class="insp-details">
+                <summary>
+                  <span>Resolved Checks ({selectedNodeResolvedGaps.length})</span>
+                  <span class="pill ok">Verified</span>
+                </summary>
+                <div class="insp-details-body">
+                  {#each selectedNodeResolvedGaps as g (g.id)}
+                    <div class="gap-card" onclick={() => { selectedGapId = g.id; drawerTab = 'gaps'; drawerOpen = true; }}>
+                      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">
+                        <strong>{g.title}</strong>
+                        <span class="pill ok">resolved</span>
+                      </div>
+                      <div class="gap-actions">
+                        <button disabled={busy === g.id || readOnly} onclick={(e) => { e.stopPropagation(); triggerVerify(g.id); }}>Re-Verify</button>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              </details>
+            {/if}
           {:else if selectedEdge}
             <div class="card">
               <strong>{selectedEdge.from} &rarr; {selectedEdge.to}</strong>
