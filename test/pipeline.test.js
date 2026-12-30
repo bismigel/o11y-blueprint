@@ -342,38 +342,38 @@ test('report is offline and importable-shape Grafana dashboards preserve topolog
 test('host detection fuses NixOS, Ansible inventory, K8s Nodes, and Pod placement', async t => {
   const { root, path, merged } = await setup(t);
   const iacDir = join(root, '..', `iac-hosts-${Date.now()}`);
-  await mkdir(join(iacDir, 'hosts', 'sitaw-amd'), { recursive: true });
+  await mkdir(join(iacDir, 'hosts', 'worker-01'), { recursive: true });
   t.after(() => rm(iacDir, { recursive: true, force: true }));
-  await writeFile(join(iacDir, 'hosts', 'sitaw-amd', 'default.nix'), '{\n  networking.hostName = "sitaw-amd";\n}\n');
-  await writeFile(join(iacDir, 'inventory.yml'), 'all:\n  children:\n    edge:\n      hosts:\n        gw-opnsense:\n          ansible_host: 192.168.10.1\n');
+  await writeFile(join(iacDir, 'hosts', 'worker-01', 'default.nix'), '{\n  networking.hostName = "worker-01";\n}\n');
+  await writeFile(join(iacDir, 'inventory.yml'), 'all:\n  children:\n    edge:\n      hosts:\n        edge-gw:\n          ansible_host: 10.0.0.1\n');
   const dumpPath = join(iacDir, 'k8s-dump.json');
   await writeFile(dumpPath, JSON.stringify({
     apiVersion: 'v1', kind: 'List',
     items: [
-      { apiVersion: 'v1', kind: 'Node', metadata: { name: 'sitaw-amd', labels: { 'node-role.kubernetes.io/worker': 'true' } } },
-      { apiVersion: 'v1', kind: 'Node', metadata: { name: 'calamansi-intel', labels: { 'node-role.kubernetes.io/control-plane': 'true' } } },
+      { apiVersion: 'v1', kind: 'Node', metadata: { name: 'worker-01', labels: { 'node-role.kubernetes.io/worker': 'true' } } },
+      { apiVersion: 'v1', kind: 'Node', metadata: { name: 'control-01', labels: { 'node-role.kubernetes.io/control-plane': 'true' } } },
       { apiVersion: 'apps/v1', kind: 'ReplicaSet', metadata: { name: 'checkout-api-6d9f8b', namespace: 'checkout', ownerReferences: [{ kind: 'Deployment', name: 'checkout-api' }] } },
-      { apiVersion: 'v1', kind: 'Pod', metadata: { name: 'checkout-api-6d9f8b-xyz', namespace: 'checkout', ownerReferences: [{ kind: 'ReplicaSet', name: 'checkout-api-6d9f8b' }] }, spec: { nodeName: 'sitaw-amd' } },
-      { apiVersion: 'v1', kind: 'Pod', metadata: { name: 'pg-main-0', namespace: 'checkout', ownerReferences: [{ kind: 'StatefulSet', name: 'pg-main' }] }, spec: { nodeName: 'calamansi-intel' } },
+      { apiVersion: 'v1', kind: 'Pod', metadata: { name: 'checkout-api-6d9f8b-xyz', namespace: 'checkout', ownerReferences: [{ kind: 'ReplicaSet', name: 'checkout-api-6d9f8b' }] }, spec: { nodeName: 'worker-01' } },
+      { apiVersion: 'v1', kind: 'Pod', metadata: { name: 'pg-main-0', namespace: 'checkout', ownerReferences: [{ kind: 'StatefulSet', name: 'pg-main' }] }, spec: { nodeName: 'control-01' } },
     ],
   }, null, 2));
   const promPath = join(iacDir, 'prom-targets.json');
   await writeFile(promPath, JSON.stringify([
-    { labels: { job: 'node-exporter', node: 'sitaw-amd' }, health: 'up' },
+    { labels: { job: 'node-exporter', node: 'worker-01' }, health: 'up' },
   ]));
   run('all', root, '--iac', iacDir, '--k8s-dump', dumpPath, '--prom-targets', promPath);
   const bp = await merged();
   const infra = bp.layers.infra.nodes;
-  const sitaw = infra.find(n => n.label === 'sitaw-amd');
-  const calamansi = infra.find(n => n.label === 'calamansi-intel');
-  const gw = infra.find(n => n.label === 'gw-opnsense');
+  const sitaw = infra.find(n => n.label === 'worker-01');
+  const calamansi = infra.find(n => n.label === 'control-01');
+  const gw = infra.find(n => n.label === 'edge-gw');
   assert.ok(sitaw && sitaw.runtime?.type === 'host', 'NixOS + K8s Node should fuse into one host node');
-  assert.equal(infra.filter(n => n.label === 'sitaw-amd').length, 1);
+  assert.equal(infra.filter(n => n.label === 'worker-01').length, 1);
   assert.equal(sitaw.obs.scrape_target, true);
   assert.ok(calamansi && calamansi.runtime?.type === 'host');
   assert.ok(gw && gw.runtime?.type === 'host' && gw.runtime?.platform === 'ansible');
   const deploy = infra.find(n => n.id === 'infra-deployment-checkout-api');
-  assert.equal(deploy.runtime?.placement?.label, 'sitaw-amd');
+  assert.equal(deploy.runtime?.placement?.label, 'worker-01');
   assert.ok(deploy.runs_on.includes(sitaw.id));
   assert.ok(bp.layers.infra.edges.some(e => e.from === deploy.id && e.to === sitaw.id && e.relation === 'runs_on'));
   assert.ok(bp.graph.arcs.some(a => a.from === deploy.id && a.to === sitaw.id && a.relation_type === 'runs_on'));

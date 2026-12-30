@@ -164,18 +164,18 @@ func TestSyncRuntimeReadOnlyK8sProxy(t *testing.T) {
 	var calls []string
 	res, err := verify.SyncRuntime(context.Background(), verify.SyncOptions{
 		OutDir:    dir,
-		Namespace: "easyshortlist",
+		Namespace: "checkout-app",
 		PromURL:   "k8s://monitoring/victoriametrics:8428",
 		ExecRunner: func(ctx context.Context, bin string, args ...string) ([]byte, error) {
 			calls = append(calls, strings.Join(args, " "))
 			joined := strings.Join(args, " ")
 			if strings.Contains(joined, "/api/v1/targets") {
-				return []byte(`{"status":"success","data":{"activeTargets":[{"labels":{"namespace":"easyshortlist","service":"app","job":"easyshortlist"},"health":"up"}]}}`), nil
+				return []byte(`{"status":"success","data":{"activeTargets":[{"labels":{"namespace":"checkout-app","service":"app","job":"checkout-app"},"health":"up"}]}}`), nil
 			}
 			if strings.Contains(joined, "get nodes") {
-				return []byte(`{"items":[{"kind":"Node","metadata":{"name":"sitaw-amd"},"status":{"addresses":[{"type":"InternalIP","address":"192.168.10.82"}]}}]}`), nil
+				return []byte(`{"items":[{"kind":"Node","metadata":{"name":"worker-01"},"status":{"addresses":[{"type":"InternalIP","address":"10.0.0.12"}]}}]}`), nil
 			}
-			return []byte(`{"items":[{"kind":"Pod","metadata":{"name":"app-1","namespace":"easyshortlist"},"spec":{"nodeName":"sitaw-amd"}}]}`), nil
+			return []byte(`{"items":[{"kind":"Pod","metadata":{"name":"app-1","namespace":"checkout-app"},"spec":{"nodeName":"worker-01"}}]}`), nil
 		},
 	})
 	if err != nil {

@@ -2781,7 +2781,7 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
       </div>
 
       <div style="display:flex;gap:6px;">
-        <input style="flex:1;" placeholder="New project name (e.g. easyshortlist)" bind:value={newProjName} />
+        <input style="flex:1;" placeholder="New project name (e.g. checkout-platform)" bind:value={newProjName} />
         <button disabled={busy === 'proj' || !newProjName.trim()} onclick={createProject}>Create / Switch</button>
       </div>
 
@@ -2803,7 +2803,7 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
             <option value="k8s_dump">k8s_dump JSON</option>
             <option value="prom_targets">prom_targets JSON</option>
           </select>
-          <input style="flex:1;" placeholder="/mnt/dev/projects/bakuran-infra/hosts" bind:value={newSourcePath} />
+          <input style="flex:1;" placeholder="/path/to/infra-repo/hosts" bind:value={newSourcePath} />
           <button disabled={busy === 'src' || !newSourcePath.trim()} onclick={addSource}>Add</button>
         </div>
       </div>
