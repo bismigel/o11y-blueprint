@@ -745,6 +745,18 @@ textarea {
   background: rgba(34, 211, 238, 0.08);
 }
 
+.selected-gap-sticky {
+  position: sticky;
+  top: -12px;
+  z-index: 6;
+  border-color: var(--app);
+  background: var(--surface-2);
+  max-height: 230px;
+  overflow-y: auto;
+  flex-shrink: 0;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
+}
+
 .melt-chips {
   display: inline-flex;
   gap: 3px;

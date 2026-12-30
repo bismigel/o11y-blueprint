@@ -2002,7 +2002,7 @@
           {/if}
         {:else}
           {#if selectedGap}
-            <div class="card" style="border-color:var(--app);background:var(--surface-2);">
+            <div class="card selected-gap-sticky">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
                 <span style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;color:var(--app);font-weight:700;">Selected Gap Details</span>
                 <div style="display:flex;gap:5px;">
