@@ -65,6 +65,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/fix", s.guardWrite(s.handleFix))
 	mux.HandleFunc("POST /api/fix/stream", s.guardWrite(s.handleFixStream))
 	mux.HandleFunc("POST /api/gaps/open-pr", s.guardWrite(s.handleOpenPR))
+	mux.HandleFunc("POST /api/gaps/open-pr/stream", s.guardWrite(s.handleOpenPRStream))
+	mux.HandleFunc("POST /api/gaps/discard-branch", s.guardWrite(s.handleDiscardBranch))
 	mux.HandleFunc("POST /api/verify", s.guardWrite(s.handleVerify))
 	mux.HandleFunc("GET /api/runtime/config", s.handleGetRuntimeConfig)
 	mux.HandleFunc("POST /api/runtime/sync", s.guardWrite(s.handleSyncRuntime))
@@ -367,6 +369,97 @@ func (s *Server) handleOpenPR(w http.ResponseWriter, r *http.Request) {
 		"output": out,
 		"gap":    updated,
 	})
+}
+
+func (s *Server) collectProjectRepoDirs(ctx context.Context) []string {
+	var repoDirs []string
+	if proj, err := s.Store.ActiveProject(ctx); err == nil && proj != nil {
+		for _, src := range proj.Sources {
+			if src.Role == "app" || src.Role == "gitops" || src.Role == "infra" {
+				repoDirs = append(repoDirs, src.Path)
+			}
+		}
+	}
+	if active := s.activeRepoPath(ctx); active != "" {
+		repoDirs = append(repoDirs, active)
+	}
+	return repoDirs
+}
+
+func (s *Server) handleOpenPRStream(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		GapID string `json:"gap_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.GapID == "" {
+		writeErr(w, http.StatusBadRequest, "gap_id is required")
+		return
+	}
+	ctx := r.Context()
+	gap, err := s.Store.GetGap(ctx, body.GapID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "gap not found: "+body.GapID)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming not supported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	var mu sync.Mutex
+	sendEvent := func(ev string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		b, _ := json.Marshal(payload)
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev, string(b))
+		flusher.Flush()
+	}
+
+	repoDirs := s.collectProjectRepoDirs(ctx)
+	prURL, _, err := remediate.PushAndOpenPRStream(ctx, repoDirs, *gap, func(line string) {
+		sendEvent("log", map[string]string{"line": line})
+	})
+	if err != nil {
+		sendEvent("error", map[string]string{"error": err.Error()})
+		return
+	}
+	updated, err := s.Store.SetAgentInProgress(ctx, gap.ID, prURL)
+	if err != nil {
+		sendEvent("error", map[string]string{"error": err.Error()})
+		return
+	}
+	sendEvent("done", map[string]any{"pr_url": prURL, "gap": updated})
+}
+
+func (s *Server) handleDiscardBranch(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		GapID string `json:"gap_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.GapID == "" {
+		writeErr(w, http.StatusBadRequest, "gap_id is required")
+		return
+	}
+	ctx := r.Context()
+	gap, err := s.Store.GetGap(ctx, body.GapID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "gap not found: "+body.GapID)
+		return
+	}
+	branch, err := remediate.DiscardBranch(ctx, s.collectProjectRepoDirs(ctx), *gap)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, err := s.Store.ResetGapToOpen(ctx, gap.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	log.Printf("[discard-branch] gap=%s branch=%s", gap.ID, branch)
+	writeJSON(w, http.StatusOK, map[string]any{"branch": branch, "gap": updated})
 }
 
 func (s *Server) handleGapDiff(w http.ResponseWriter, r *http.Request) {

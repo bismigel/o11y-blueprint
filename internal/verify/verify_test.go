@@ -2,6 +2,8 @@ package verify_test
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -186,5 +188,65 @@ func TestSyncRuntimeReadOnlyK8sProxy(t *testing.T) {
 	}
 	if len(calls) != 3 {
 		t.Fatalf("expected 3 read-only kubectl calls, got %d: %v", len(calls), calls)
+	}
+}
+
+func TestCheckTracesLivePIIGuard(t *testing.T) {
+	ctx := context.Background()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/services":
+			_, _ = w.Write([]byte(`{"data":["kratos","checkout-api"]}`))
+		case "/api/traces":
+			svc := r.URL.Query().Get("service")
+			if svc == "kratos" {
+				_, _ = w.Write([]byte(`{"data":[{"spans":[{"tags":[{"key":"http.request.header.authorization"},{"key":"http.method"}]}]}]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"data":[{"spans":[{"tags":[{"key":"http.method"},{"key":"http.status_code"}]}]}]}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "workspace.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	bp := model.Blueprint{
+		Project: "demo",
+		Nodes: []model.Node{
+			{ID: "app:kratos", Layer: "app", Service: "kratos", Label: "kratos"},
+			{ID: "app:checkout-api", Layer: "app", Service: "checkout-api", Label: "checkout-api"},
+		},
+		Gaps: []model.Gap{
+			{ID: "app:kratos:trace_enabled", Layer: "app", TargetID: "app:kratos", RuleID: "trace_enabled", Severity: "high", Title: "Trace", Status: model.StatusOpen},
+			{ID: "app:checkout-api:trace_enabled", Layer: "app", TargetID: "app:checkout-api", RuleID: "trace_enabled", Severity: "high", Title: "Trace", Status: model.StatusOpen},
+		},
+	}
+	if err := st.SaveDiscovery(ctx, &bp); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := verify.Run(ctx, verify.Options{
+		Store:     st,
+		All:       true,
+		TracesURL: ts.URL,
+	})
+	if err != nil {
+		t.Fatalf("verify.Run failed: %v", err)
+	}
+	if len(res.Resolved) != 1 || res.Resolved[0] != "app:checkout-api:trace_enabled" {
+		t.Fatalf("expected only checkout-api resolved, got resolved=%v failed=%v", res.Resolved, res.Failed)
+	}
+	kratosGap, _ := st.GetGap(ctx, "app:kratos:trace_enabled")
+	if kratosGap.Receipt == nil || kratosGap.Receipt.Status != "fail" || !strings.Contains(kratosGap.Receipt.EvidenceOutput, "authorization") {
+		t.Fatalf("expected kratos PII failure receipt, got %+v", kratosGap.Receipt)
+	}
+	cleanGap, _ := st.GetGap(ctx, "app:checkout-api:trace_enabled")
+	if cleanGap.Receipt == nil || cleanGap.Receipt.Status != "pass" || !strings.Contains(cleanGap.Receipt.EvidenceOutput, "PII check: clean") {
+		t.Fatalf("expected clean PII pass receipt, got %+v", cleanGap.Receipt)
 	}
 }

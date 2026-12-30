@@ -96,6 +96,8 @@ func TestReadOnlyModeBlocksMutations(t *testing.T) {
 	for _, tc := range []struct{ path, body string }{
 		{"/api/fix", `{"gap_id":"app:checkout-api:red_metrics"}`},
 		{"/api/gaps/open-pr", `{"gap_id":"app:checkout-api:red_metrics"}`},
+		{"/api/gaps/open-pr/stream", `{"gap_id":"app:checkout-api:red_metrics"}`},
+		{"/api/gaps/discard-branch", `{"gap_id":"app:checkout-api:red_metrics"}`},
 		{"/api/projects/sources", `{"role":"gitops","path":"/tmp/x"}`},
 	} {
 		res := post(tc.path, tc.body)

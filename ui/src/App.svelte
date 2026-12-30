@@ -85,6 +85,8 @@
   let gapDiffData = $state(null);
   let gapDiffLoading = $state(false);
   let gapDiffErr = $state('');
+  let pushLiveLines = $state([]);
+  let pushError = $state('');
   let fixTargetGap = $state(null);
   let fixModelChoice = $state('');
   let fixRepoChoice = $state('');
@@ -948,24 +950,93 @@
     if (readOnly) { notify('Read-only mode enabled'); return; }
     if (!gap?.id) return;
     busy = 'pr:' + gap.id;
+    pushLiveLines = ['Starting git push & PR creation...'];
+    pushError = '';
     try {
-      const res = await fetch('/api/gaps/open-pr', {
+      const res = await fetch('/api/gaps/open-pr/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ gap_id: gap.id }),
+      });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.error || `HTTP ${res.status}`);
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let donePR = '';
+      let streamErr = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const chunk of parts) {
+          const evLine = chunk.split('\n').find((l) => l.startsWith('event: '));
+          const dataLine = chunk.split('\n').find((l) => l.startsWith('data: '));
+          if (!evLine || !dataLine) continue;
+          const ev = evLine.slice(7).trim();
+          const payload = JSON.parse(dataLine.slice(6));
+          if (ev === 'log' && payload.line) {
+            pushLiveLines = [...pushLiveLines.slice(-49), payload.line];
+          } else if (ev === 'done') {
+            donePR = payload.pr_url || '';
+          } else if (ev === 'error') {
+            streamErr = payload.error || 'push failed';
+          }
+        }
+      }
+      if (streamErr) throw new Error(streamErr);
+      if (lastFixResult && lastFixResult.gap_id === gap.id && donePR) {
+        lastFixResult = { ...lastFixResult, pr_url: donePR };
+      }
+      await load();
+      notify(donePR ? `PR ready: ${donePR}` : 'Branch pushed');
+    } catch (e) {
+      pushError = e.message;
+      notify('Push & Open PR failed: ' + e.message);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function discardBranchForGap(gap) {
+    if (readOnly) { notify('Read-only mode enabled'); return; }
+    if (!gap?.id) return;
+    busy = 'discard:' + gap.id;
+    pushLiveLines = [];
+    pushError = '';
+    try {
+      const res = await fetch('/api/gaps/discard-branch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ gap_id: gap.id }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      if (lastFixResult && lastFixResult.gap_id === gap.id && data.pr_url) {
-        lastFixResult = { ...lastFixResult, pr_url: data.pr_url };
+      if (lastFixResult && lastFixResult.gap_id === gap.id) {
+        lastFixResult = null;
       }
+      gapDiffData = null;
       await load();
-      notify(data.pr_url ? `PR ready: ${data.pr_url}` : 'Branch pushed');
+      notify(`Discarded ${data.branch || 'branch'} — gap reset to open`);
     } catch (e) {
-      notify('Push & Open PR failed: ' + e.message);
+      notify('Discard branch failed: ' + e.message);
     } finally {
       busy = '';
     }
+  }
+
+  const hasActiveGapFilters = $derived(
+    Boolean(filterLayer || filterStatus || filterPillar || quickWinsOnly)
+  );
+  function resetGapFilters() {
+    filterLayer = '';
+    filterStatus = '';
+    filterPillar = '';
+    quickWinsOnly = false;
   }
 
   // Agent Fix modal: 4-step progress + target highlighting.
@@ -1472,7 +1543,7 @@
 <svelte:window onpointermove={onPointerMove} onpointerup={onPointerUp} />
 
 <div class="shell">
-  <nav class="sidenav" class:collapsed={navCollapsed}>
+  <nav class={navCollapsed ? 'sidenav collapsed' : 'sidenav'}>
     <div class="sidenav-brand">
       <span class="sidenav-brand-icon" aria-hidden="true" style="display:inline-flex;align-items:center;">
         <svg width="26" height="26" viewBox="0 0 64 64" fill="none">
@@ -1501,23 +1572,23 @@
 
     <div class="sidenav-section">
       {#if !navCollapsed}<div class="sidenav-section-title">Views</div>{/if}
-      <button class="nav-item" class:active={activeLayer === 'overview'} onclick={() => (activeLayer = 'overview')} title="Overview">
+      <button class={activeLayer === 'overview' ? 'nav-item active' : 'nav-item'} onclick={() => (activeLayer = 'overview')} title="Overview">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2" width="5" height="5" rx="1" /><rect x="9" y="2" width="5" height="5" rx="1" /><rect x="2" y="9" width="5" height="5" rx="1" /><rect x="9" y="9" width="5" height="5" rx="1" /></svg>
         {#if !navCollapsed}<span class="nav-label">Overview</span>{/if}
       </button>
-      <button class="nav-item" class:active={activeLayer === 'unified'} onclick={() => (activeLayer = 'unified')} title="Service Map">
+      <button class={activeLayer === 'unified' ? 'nav-item active' : 'nav-item'} onclick={() => (activeLayer = 'unified')} title="Service Map">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="3.5" cy="3.5" r="2" /><circle cx="12.5" cy="3.5" r="2" /><circle cx="8" cy="12.5" r="2" /><path d="M5.5 3.5h5M4.4 5.3 6.9 10.6M11.6 5.3 9.1 10.6" /></svg>
         {#if !navCollapsed}<span class="nav-label">Service Map</span>{/if}
       </button>
-      <button class="nav-item" class:active={activeLayer === 'app'} onclick={() => (activeLayer = 'app')} title="User Journeys">
+      <button class={activeLayer === 'app' ? 'nav-item active' : 'nav-item'} onclick={() => (activeLayer = 'app')} title="User Journeys">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="3" cy="13" r="1.6" /><circle cx="13" cy="3" r="1.6" /><path d="M4.6 13H9a3 3 0 0 0 3-3V4.6" stroke-dasharray="2.5 2" /></svg>
         {#if !navCollapsed}<span class="nav-label">User Journeys</span>{/if}
       </button>
-      <button class="nav-item" class:active={activeLayer === 'infra'} onclick={() => (activeLayer = 'infra')} title="Infrastructure">
+      <button class={activeLayer === 'infra' ? 'nav-item active' : 'nav-item'} onclick={() => (activeLayer = 'infra')} title="Infrastructure">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><rect x="2" y="2.5" width="12" height="4.5" rx="1" /><rect x="2" y="9" width="12" height="4.5" rx="1" /><path d="M4.5 4.75h.01M4.5 11.25h.01" /></svg>
         {#if !navCollapsed}<span class="nav-label">Infrastructure</span>{/if}
       </button>
-      <button class="nav-item" class:active={activeLayer === 'network'} onclick={() => (activeLayer = 'network')} title="Network Map">
+      <button class={activeLayer === 'network' ? 'nav-item active' : 'nav-item'} onclick={() => (activeLayer = 'network')} title="Network Map">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6" /><path d="M2 8h12M8 2c2.2 2.2 2.2 9.8 0 12M8 2c-2.2 2.2-2.2 9.8 0 12" /></svg>
         {#if !navCollapsed}<span class="nav-label">Network Map</span>{/if}
       </button>
@@ -1527,18 +1598,18 @@
 
     <div class="sidenav-section">
       {#if !navCollapsed}<div class="sidenav-section-title">Workspace</div>{/if}
-      <button class="nav-item" class:active={drawerOpen && drawerTab === 'gaps'} onclick={() => { drawerOpen = true; drawerTab = 'gaps'; }} title="Gaps">
+      <button class={drawerOpen && drawerTab === 'gaps' ? 'nav-item active' : 'nav-item'} onclick={() => { drawerOpen = true; drawerTab = 'gaps'; }} title="Gaps">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2 14 13.5H2Z" /><path d="M8 6.5v3M8 11.8h.01" /></svg>
         {#if !navCollapsed}
           <span class="nav-label">Gaps</span>
           {#if openGapCount > 0}<span class="nav-badge">{openGapCount}</span>{/if}
         {/if}
       </button>
-      <button class="nav-item" class:active={drawerOpen && drawerTab === 'chat'} onclick={() => { drawerOpen = true; drawerTab = 'chat'; }} title="AI Architect">
+      <button class={drawerOpen && drawerTab === 'chat' ? 'nav-item active' : 'nav-item'} onclick={() => { drawerOpen = true; drawerTab = 'chat'; }} title="AI Architect">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M7 2 8.4 6 12.5 7.4 8.4 8.8 7 12.8 5.6 8.8 1.5 7.4 5.6 6Z" /><path d="M12.5 10l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7Z" /></svg>
         {#if !navCollapsed}<span class="nav-label">AI Architect</span>{/if}
       </button>
-      <button class="nav-item" class:active={drawerOpen && drawerTab === 'inspector'} onclick={() => { drawerOpen = true; drawerTab = 'inspector'; }} title="Inspector">
+      <button class={drawerOpen && drawerTab === 'inspector' ? 'nav-item active' : 'nav-item'} onclick={() => { drawerOpen = true; drawerTab = 'inspector'; }} title="Inspector">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="4.2" /><path d="M10.2 10.2 14 14" /></svg>
         {#if !navCollapsed}<span class="nav-label">Inspector</span>{/if}
       </button>
@@ -1604,7 +1675,7 @@
     </div>
   </header>
 
-  <div class="workspace" class:no-drawer={!drawerOpen}>
+  <div class={drawerOpen ? 'workspace' : 'workspace no-drawer'}>
     {#if activeLayer === 'overview'}
       <div class="overview-wrap">
         <div class="ov-hero">
@@ -2203,6 +2274,11 @@
             {:else}
               <div class="card">
                 <strong style="font-size:12px;">MELT Already In Place</strong>
+                {#if selectedNode.obs?.evidence?.otel_sampling === 'missing_sampling_ratio'}
+                  <div style="margin-top:6px;">
+                    <span class="pill warn">OTel wired without explicit sampling ratio — root spans may be silently dropped</span>
+                  </div>
+                {/if}
                 <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
                   {#each ['M', 'E', 'L', 'T'] as k (k)}
                     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;font-size:11px;">
@@ -2303,14 +2379,14 @@
             {/each}
           </div>
 
-          <div style="display:flex;gap:6px;flex-wrap:wrap;">
-            <select style="flex:1;" bind:value={filterLayer}>
+          <div class="filter-bar">
+            <select bind:value={filterLayer} aria-label="Filter by layer">
               <option value="">All Layers</option>
               <option value="app">App</option>
               <option value="infra">Infra</option>
               <option value="network">Network</option>
             </select>
-            <select style="flex:1;" bind:value={filterStatus}>
+            <select bind:value={filterStatus} aria-label="Filter by status">
               <option value="">All Statuses</option>
               <option value="open">open</option>
               <option value="agent_in_progress">agent_in_progress</option>
@@ -2327,6 +2403,12 @@
               Quick Wins
             </button>
           </div>
+          {#if hasActiveGapFilters}
+            <div class="filter-meta">
+              <span>Showing {filteredGaps.length} of {allGaps.length} gaps</span>
+              <button class="filter-reset" onclick={resetGapFilters}>Reset filters</button>
+            </div>
+          {/if}
 
           {#if busy.startsWith('fix:') || fixStatusBanner}
             <div class="card" style="border-color:{busy.startsWith('fix:') ? 'var(--app)' : fixStatusBanner.startsWith('Fix error:') ? 'var(--danger)' : 'var(--ok)'};">
@@ -2514,13 +2596,21 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
                 <button
                   class="btn-link compact ok"
-                  disabled={busy === 'pr:' + selectedGap.id || readOnly}
+                  disabled={busy === 'pr:' + selectedGap.id || busy === 'discard:' + selectedGap.id || readOnly}
                   onclick={() => openPRForGap(selectedGap)}
                 >
                   {busy === 'pr:' + selectedGap.id ? 'Pushing & Opening PR...' : 'Push & Open PR'}
                 </button>
                 <button onclick={() => copyText(selectedGapAction.diffCmd, 'Diff command')}>Copy Diff</button>
                 <button onclick={() => copyText(selectedGapAction.mergeCmd, 'Merge command')}>Copy Merge</button>
+                <button
+                  class="btn-danger-ghost"
+                  disabled={busy === 'pr:' + selectedGap.id || busy === 'discard:' + selectedGap.id || readOnly}
+                  onclick={() => discardBranchForGap(selectedGap)}
+                  title="Delete the local o11y/fix-* branch and reset this gap to open"
+                >
+                  {busy === 'discard:' + selectedGap.id ? 'Discarding...' : 'Discard Branch'}
+                </button>
               </div>
             {:else if selectedGapAction.url}
               <div style="display:flex;gap:6px;align-items:center;">
@@ -2542,6 +2632,12 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
             </div>
             <pre class="code" style="margin-top:6px;">{selectedGapAction.diffCmd}
 {selectedGapAction.mergeCmd}</pre>
+            {#if pushLiveLines.length > 0}
+              <div class="fix-log" style="margin-top:8px;">{pushLiveLines.join('\n')}</div>
+            {/if}
+            {#if pushError}
+              <div style="margin-top:6px;font-size:12px;color:var(--danger);">{pushError}</div>
+            {/if}
           {:else if selectedGapAction.url}
             <div style="margin-top:6px;">
               <a href={selectedGapAction.url} target="_blank" rel="noreferrer" style="color:var(--app);font-size:12px;font-family:var(--mono);word-break:break-all;">

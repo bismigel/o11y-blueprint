@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -68,7 +70,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	var traceServices map[string]bool
+	var traceServices map[string]string
 	if opts.TracesURL != "" {
 		traceServices = fetchTraceServices(ctx, opts.TracesURL)
 	}
@@ -109,7 +111,7 @@ func evaluateGap(
 	nodes map[string]model.Node,
 	promTargets []promTarget,
 	k8sItems []k8sItem,
-	traceServices map[string]bool,
+	traceServices map[string]string,
 	opts Options,
 	now string,
 ) (model.Receipt, bool) {
@@ -243,9 +245,9 @@ func evaluateGap(
 		return checkLogsLive(ctx, g.ID, opts.LogsURL, projectName, node, now), true
 	}
 
-	// 6. Read-only live VictoriaTraces / Jaeger services check for trace_enabled / trace_propagation / otel_wiring.
+	// 6. Read-only live VictoriaTraces / Jaeger services + PII attribute check.
 	if opts.TracesURL != "" && (g.RuleID == "trace_enabled" || g.RuleID == "trace_propagation" || g.RuleID == "otel_wiring") && hasNode {
-		return checkTracesLive(g.ID, projectName, node, traceServices, now), true
+		return checkTracesLive(ctx, opts.TracesURL, g.ID, projectName, node, traceServices, now), true
 	}
 
 	return model.Receipt{}, false
@@ -670,8 +672,8 @@ func runPromLiveQuery(ctx context.Context, gapID, promURL, promQL, target, now s
 	}
 }
 
-func fetchTraceServices(ctx context.Context, tracesURL string) map[string]bool {
-	out := map[string]bool{}
+func fetchTraceServices(ctx context.Context, tracesURL string) map[string]string {
+	out := map[string]string{}
 	body, status, err := queryK8sOrHTTP(ctx, tracesURL, "/select/jaeger/api/services")
 	if err != nil || status >= 400 {
 		// Fallback to standard Jaeger API path if non-VictoriaTraces endpoint.
@@ -685,23 +687,106 @@ func fetchTraceServices(ctx context.Context, tracesURL string) map[string]bool {
 	}
 	if json.Unmarshal(body, &parsed) == nil {
 		for _, s := range parsed.Data {
-			out[strings.ToLower(s)] = true
-			out[probes.Slug(s)] = true
+			out[strings.ToLower(s)] = s
+			out[probes.Slug(s)] = s
 		}
 	}
 	return out
 }
 
-func checkTracesLive(gapID, projectName string, n model.Node, services map[string]bool, now string) model.Receipt {
-	projSlug := probes.Slug(projectName)
-	matched := services[strings.ToLower(n.Service)] || services[probes.Slug(n.Service)]
-	if !matched && (n.Service == "app" || n.Service == projSlug) && projSlug != "" {
-		matched = services[projSlug]
+var sensitiveSpanKeys = []string{
+	"password", "passwd", "secret", "authorization", "cookie", "set-cookie",
+	"api_key", "apikey", "x-api-key", "access_token", "refresh_token", "id_token",
+	"session_token", "private_key", "credit_card", "ssn",
+}
+
+func isSensitiveSpanKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	for _, pat := range sensitiveSpanKeys {
+		if lk == pat || strings.HasSuffix(lk, "."+pat) || strings.HasSuffix(lk, "_"+pat) || strings.Contains(lk, "password") || strings.Contains(lk, "secret") {
+			return true
+		}
 	}
-	if matched {
+	return false
+}
+
+// inspectTracesForPII queries up to 3 recent traces for serviceName and returns
+// (traceCount, uniqueSensitiveKeys). Read-only GET.
+func inspectTracesForPII(ctx context.Context, tracesURL, serviceName string) (int, []string) {
+	q := "service=" + url.QueryEscape(serviceName) + "&limit=3"
+	body, status, err := queryK8sOrHTTP(ctx, tracesURL, "/select/jaeger/api/traces?"+q)
+	if err != nil || status >= 400 {
+		body, status, err = queryK8sOrHTTP(ctx, tracesURL, "/api/traces?"+q)
+		if err != nil || status >= 400 {
+			return 0, nil
+		}
+	}
+	var parsed struct {
+		Data []struct {
+			Spans []struct {
+				Tags []struct {
+					Key string `json:"key"`
+				} `json:"tags"`
+			} `json:"spans"`
+			Processes map[string]struct {
+				Tags []struct {
+					Key string `json:"key"`
+				} `json:"tags"`
+			} `json:"processes"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &parsed) != nil {
+		return 0, nil
+	}
+	seen := map[string]bool{}
+	var found []string
+	for _, tr := range parsed.Data {
+		for _, sp := range tr.Spans {
+			for _, tag := range sp.Tags {
+				if isSensitiveSpanKey(tag.Key) && !seen[tag.Key] {
+					seen[tag.Key] = true
+					found = append(found, tag.Key)
+				}
+			}
+		}
+		for _, proc := range tr.Processes {
+			for _, tag := range proc.Tags {
+				if isSensitiveSpanKey(tag.Key) && !seen[tag.Key] {
+					seen[tag.Key] = true
+					found = append(found, tag.Key)
+				}
+			}
+		}
+	}
+	sort.Strings(found)
+	return len(parsed.Data), found
+}
+
+func checkTracesLive(ctx context.Context, tracesURL, gapID, projectName string, n model.Node, services map[string]string, now string) model.Receipt {
+	projSlug := probes.Slug(projectName)
+	matchedSvc := services[strings.ToLower(n.Service)]
+	if matchedSvc == "" {
+		matchedSvc = services[probes.Slug(n.Service)]
+	}
+	if matchedSvc == "" && (n.Service == "app" || n.Service == projSlug) && projSlug != "" {
+		matchedSvc = services[projSlug]
+	}
+	if matchedSvc != "" {
+		trCount, sensitive := inspectTracesForPII(ctx, tracesURL, matchedSvc)
+		if len(sensitive) > 0 {
+			return model.Receipt{
+				GapID: gapID, Method: "victoriatraces-live", CheckedAt: now, Target: matchedSvc,
+				Status: "fail",
+				EvidenceOutput: fmt.Sprintf("VictoriaTraces found spans for %q, but PII/sensitive attributes detected (%s) — redact before resolving", matchedSvc, strings.Join(sensitive, ", ")),
+			}
+		}
+		detail := fmt.Sprintf("VictoriaTraces confirms live trace spans for service %q", matchedSvc)
+		if trCount > 0 {
+			detail += fmt.Sprintf(" (PII check: clean across %d trace(s))", trCount)
+		}
 		return model.Receipt{
-			GapID: gapID, Method: "victoriatraces-live", CheckedAt: now, Target: n.Service,
-			Status: "pass", EvidenceOutput: fmt.Sprintf("VictoriaTraces confirms live trace spans for service %q", n.Service),
+			GapID: gapID, Method: "victoriatraces-live", CheckedAt: now, Target: matchedSvc,
+			Status: "pass", EvidenceOutput: detail,
 		}
 	}
 	return model.Receipt{

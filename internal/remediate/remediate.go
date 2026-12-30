@@ -488,6 +488,17 @@ func createForgejoPR(ctx context.Context, remoteURL, compareURL, branch string, 
 // to origin and creates a Draft/WIP PR (or returns a compare URL). It searches repoDirs
 // to find the git repository containing the branch.
 func PushAndOpenPR(ctx context.Context, repoDirs []string, gap model.Gap) (string, string, error) {
+	return PushAndOpenPRStream(ctx, repoDirs, gap, nil)
+}
+
+// PushAndOpenPRStream pushes an existing local o11y fix branch while streaming git push
+// and PR creation output lines to onLog.
+func PushAndOpenPRStream(ctx context.Context, repoDirs []string, gap model.Gap, onLog func(string)) (string, string, error) {
+	emit := func(line string) {
+		if onLog != nil && strings.TrimSpace(line) != "" {
+			onLog(line)
+		}
+	}
 	if !strings.HasPrefix(gap.PRURL, "branch:") {
 		return "", "", fmt.Errorf("gap %s does not have a local branch fix (pr_url=%q)", gap.ID, gap.PRURL)
 	}
@@ -496,7 +507,93 @@ func PushAndOpenPR(ctx context.Context, repoDirs []string, gap model.Gap) (strin
 		return "", "", fmt.Errorf("empty branch name for gap %s", gap.ID)
 	}
 
-	var repoDir string
+	repoDir, err := findBranchRepo(ctx, repoDirs, branch)
+	if err != nil {
+		return "", "", err
+	}
+
+	remoteURL, err := runGit(ctx, repoDir, "remote", "get-url", "origin")
+	if err != nil || strings.TrimSpace(remoteURL) == "" {
+		return "", "", fmt.Errorf("no origin remote configured in %s", repoDir)
+	}
+	remoteURL = strings.TrimSpace(remoteURL)
+
+	// Allow up to 5 minutes so repo pre-push CI hooks (tests, schema checks) can complete.
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+
+	emit(fmt.Sprintf("Pushing %s to origin (%s)...", branch, repoDir))
+	pushOut, err := runGitStream(pctx, repoDir, onLog, "push", "-u", "origin", branch)
+	if err != nil {
+		return "", strings.TrimSpace(pushOut), fmt.Errorf("git push failed: %w", err)
+	}
+
+	if !strings.Contains(remoteURL, "github.com") {
+		compareURL := extractCompareURL(pushOut)
+		emit("Creating Draft/WIP PR on Forgejo/Gitea...")
+		if prURL := createForgejoPR(pctx, remoteURL, compareURL, branch, gap); prURL != "" {
+			emit("PR created: " + prURL)
+			return prURL, strings.TrimSpace(pushOut), nil
+		}
+		if compareURL != "" {
+			emit("Compare URL: " + compareURL)
+			return compareURL, strings.TrimSpace(pushOut), nil
+		}
+		if strings.HasPrefix(remoteURL, "http://") || strings.HasPrefix(remoteURL, "https://") {
+			base := strings.TrimSuffix(remoteURL, ".git")
+			u := fmt.Sprintf("%s/compare/main...%s", base, branch)
+			emit("Compare URL: " + u)
+			return u, strings.TrimSpace(pushOut), nil
+		}
+		return "", strings.TrimSpace(pushOut), fmt.Errorf("branch %s pushed, but could not determine PR or compare URL", branch)
+	}
+
+	emit("Creating Draft PR via gh CLI...")
+	cmd := exec.CommandContext(pctx, "gh", "pr", "create", "--draft",
+		"--title", fmt.Sprintf("o11y: %s (%s)", gap.Title, gap.TargetID),
+		"--body", BuildPRBody(gap, branch),
+		"--head", branch,
+	)
+	cmd.Dir = repoDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		viewCmd := exec.CommandContext(pctx, "gh", "pr", "view", branch, "--json", "url", "-q", ".url")
+		viewCmd.Dir = repoDir
+		if viewOut, verr := viewCmd.Output(); verr == nil && strings.TrimSpace(string(viewOut)) != "" {
+			u := strings.TrimSpace(string(viewOut))
+			emit("Existing PR: " + u)
+			return u, strings.TrimSpace(pushOut), nil
+		}
+		return "", strings.TrimSpace(string(out)), fmt.Errorf("gh pr create failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	u := strings.TrimSpace(string(out))
+	emit("PR created: " + u)
+	return u, strings.TrimSpace(pushOut), nil
+}
+
+// DiscardBranch deletes a local o11y/fix-* branch for a gap. Refuses to delete non-o11y branches.
+func DiscardBranch(ctx context.Context, repoDirs []string, gap model.Gap) (string, error) {
+	var branch string
+	if strings.HasPrefix(gap.PRURL, "branch:") {
+		branch = strings.TrimSpace(strings.TrimPrefix(gap.PRURL, "branch:"))
+	} else {
+		branch = "o11y/fix-" + probes.Slug(gap.ID)
+	}
+	if !strings.HasPrefix(branch, "o11y/fix-") {
+		return "", fmt.Errorf("refusing to delete non-o11y branch %q", branch)
+	}
+	repoDir, err := findBranchRepo(ctx, repoDirs, branch)
+	if err != nil {
+		// Branch already gone locally — still allow resetting the gap state cleanly.
+		return branch, nil
+	}
+	if out, err := runGit(ctx, repoDir, "branch", "-D", branch); err != nil {
+		return "", fmt.Errorf("git branch -D %s: %w (%s)", branch, err, strings.TrimSpace(out))
+	}
+	return branch, nil
+}
+
+func findBranchRepo(ctx context.Context, repoDirs []string, branch string) (string, error) {
 	seen := map[string]bool{}
 	for _, dir := range repoDirs {
 		dir = strings.TrimSpace(dir)
@@ -517,60 +614,51 @@ func PushAndOpenPR(ctx context.Context, repoDirs []string, gap model.Gap) (strin
 		}
 		seen[top] = true
 		if _, err := runGit(ctx, top, "rev-parse", "--verify", "refs/heads/"+branch); err == nil {
-			repoDir = top
-			break
+			return top, nil
 		}
 	}
-	if repoDir == "" {
-		return "", "", fmt.Errorf("local branch %q not found in attached repositories", branch)
+	return "", fmt.Errorf("local branch %q not found in attached repositories", branch)
+}
+
+func runGitStream(ctx context.Context, dir string, onLog func(string), args ...string) (string, error) {
+	if onLog == nil {
+		return runGit(ctx, dir, args...)
 	}
-
-	remoteURL, err := runGit(ctx, repoDir, "remote", "get-url", "origin")
-	if err != nil || strings.TrimSpace(remoteURL) == "" {
-		return "", "", fmt.Errorf("no origin remote configured in %s", repoDir)
-	}
-	remoteURL = strings.TrimSpace(remoteURL)
-
-	// Allow up to 5 minutes so repo pre-push CI hooks (tests, schema checks) can complete.
-	pctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-
-	pushOut, err := runGit(pctx, repoDir, "push", "-u", "origin", branch)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", strings.TrimSpace(pushOut), fmt.Errorf("git push failed: %w", err)
+		return "", err
 	}
-
-	if !strings.Contains(remoteURL, "github.com") {
-		compareURL := extractCompareURL(pushOut)
-		if prURL := createForgejoPR(pctx, remoteURL, compareURL, branch, gap); prURL != "" {
-			return prURL, strings.TrimSpace(pushOut), nil
-		}
-		if compareURL != "" {
-			return compareURL, strings.TrimSpace(pushOut), nil
-		}
-		if strings.HasPrefix(remoteURL, "http://") || strings.HasPrefix(remoteURL, "https://") {
-			base := strings.TrimSuffix(remoteURL, ".git")
-			return fmt.Sprintf("%s/compare/main...%s", base, branch), strings.TrimSpace(pushOut), nil
-		}
-		return "", strings.TrimSpace(pushOut), fmt.Errorf("branch %s pushed, but could not determine PR or compare URL", branch)
-	}
-
-	cmd := exec.CommandContext(pctx, "gh", "pr", "create", "--draft",
-		"--title", fmt.Sprintf("o11y: %s (%s)", gap.Title, gap.TargetID),
-		"--body", BuildPRBody(gap, branch),
-		"--head", branch,
-	)
-	cmd.Dir = repoDir
-	out, err := cmd.CombinedOutput()
+	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		viewCmd := exec.CommandContext(pctx, "gh", "pr", "view", branch, "--json", "url", "-q", ".url")
-		viewCmd.Dir = repoDir
-		if viewOut, verr := viewCmd.Output(); verr == nil && strings.TrimSpace(string(viewOut)) != "" {
-			return strings.TrimSpace(string(viewOut)), strings.TrimSpace(pushOut), nil
-		}
-		return "", strings.TrimSpace(string(out)), fmt.Errorf("gh pr create failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		return "", err
 	}
-	return strings.TrimSpace(string(out)), strings.TrimSpace(pushOut), nil
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	readPipe := func(r io.Reader) {
+		defer wg.Done()
+		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 0, 64*1024), 512*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			mu.Lock()
+			buf.WriteString(line)
+			buf.WriteByte('\n')
+			mu.Unlock()
+			onLog(line)
+		}
+	}
+	wg.Add(2)
+	go readPipe(stdout)
+	go readPipe(stderr)
+	wg.Wait()
+	err = cmd.Wait()
+	return buf.String(), err
 }
 
 // GapDiff holds the git diff for a gap's fix branch so the UI can render a GitHub-style diff view.

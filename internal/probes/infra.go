@@ -352,12 +352,16 @@ func k8sInfraToNode(d k8sInfraDoc, source string, runtimeDump bool) (model.Node,
 				ports = append(ports, p.ContainerPort)
 			}
 		}
+		hasSampling := false
 		for _, env := range c.Env {
 			ename := strings.ToUpper(env.Name)
 			eval := strings.TrimSpace(env.Value)
 			if IsOTelEnv(ename, eval) {
 				obs.OTelWired = true
 				obs.Evidence["otel_wiring"] = source + ":1"
+			}
+			if IsOTelSamplingEnv(ename, eval) {
+				hasSampling = true
 			}
 			if eval != "" && (strings.HasSuffix(ename, "_ADDR") || strings.HasSuffix(ename, "_URL") || strings.HasSuffix(ename, "_HOST") || strings.HasSuffix(ename, "_ENDPOINT")) && !strings.Contains(ename, "COLLECTOR") && !strings.Contains(ename, "OTLP") {
 				for _, part := range strings.Split(eval, ",") {
@@ -397,6 +401,13 @@ func k8sInfraToNode(d k8sInfraDoc, source string, runtimeDump bool) (model.Node,
 		if c.ReadinessProbe != nil {
 			obs.ReadinessProbe = true
 			obs.Evidence["readiness_probe"] = source + ":1"
+		}
+		if obs.OTelWired {
+			if hasSampling {
+				obs.Evidence["otel_sampling"] = "explicit"
+			} else if obs.Evidence["otel_sampling"] != "explicit" {
+				obs.Evidence["otel_sampling"] = "missing_sampling_ratio"
+			}
 		}
 		if c.LivenessProbe != nil {
 			obs.LivenessProbe = true
@@ -756,4 +767,20 @@ func IsOTelEnv(name, val string) bool {
 		return true
 	}
 	return false
+}
+
+// IsOTelSamplingEnv reports whether an env var explicitly configures trace sampling.
+func IsOTelSamplingEnv(name, val string) bool {
+	ename := strings.ToUpper(strings.TrimSpace(name))
+	if strings.TrimSpace(val) == "" {
+		return false
+	}
+	switch ename {
+	case "OTEL_TRACES_SAMPLER",
+		"OTEL_TRACES_SAMPLER_ARG",
+		"TRACING_PROVIDERS_OTLP_SAMPLING_SAMPLING_RATIO",
+		"TRACING_SAMPLING_RATIO":
+		return true
+	}
+	return strings.Contains(ename, "SAMPL") && (strings.Contains(ename, "OTEL") || strings.Contains(ename, "TRAC"))
 }

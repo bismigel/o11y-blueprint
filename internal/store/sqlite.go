@@ -314,6 +314,20 @@ func (s *Store) SetAgentInProgress(ctx context.Context, gapID, prURL string) (*m
 	return g, nil
 }
 
+func (s *Store) ResetGapToOpen(ctx context.Context, gapID string) (*model.Gap, error) {
+	g, err := s.GetGap(ctx, gapID)
+	if err != nil {
+		return nil, err
+	}
+	g.Status = model.StatusOpen
+	g.PRURL = ""
+	g.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := s.upsertGap(ctx, *g); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
 func (s *Store) SetNeedsHuman(ctx context.Context, gapID string, rec model.Recommendation) (*model.Gap, error) {
 	g, err := s.GetGap(ctx, gapID)
 	if err != nil {
