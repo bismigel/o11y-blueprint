@@ -78,7 +78,7 @@ var (
 		"vendor": true, ".terraform": true, ".venv": true, "dist": true,
 		"coverage": true, "__pycache__": true, "_site": true,
 	}
-	allowExt   = regexp.MustCompile(`(?i)(\.(mjs|cjs|js|ts|tsx|jsx|py|go|java|cs|csproj|gradle|mod|ya?ml|json|tf|conf|sh|toml|md|nix)|(^|/)Dockerfile)$`)
+	allowExt   = regexp.MustCompile(`(?i)(\.(mjs|cjs|js|ts|tsx|jsx|py|go|java|cs|csproj|gradle|mod|ya?ml|json|tf|conf|sh|toml|md|nix)|(^|/)Dockerfile|(^|/)pom\.xml)$`)
 	iacExt     = regexp.MustCompile(`(?i)\.(ya?ml|tf|conf|nix)$`)
 	secretFile = regexp.MustCompile(`(?i)(^|/)(\.env(\..*)?|.*credentials.*|.*secrets?.*|.*\.pem$|.*\.key$|.*\.p12$|.*\.pfx$|id_rsa(\..*)?|id_ed25519(\..*)?|.*\.crt$|.*\.cer$)`)
 	slugRe     = regexp.MustCompile(`[^a-z0-9]+`)

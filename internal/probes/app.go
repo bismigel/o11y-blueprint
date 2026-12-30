@@ -14,9 +14,22 @@ import (
 
 var (
 	codeExt      = regexp.MustCompile(`(?i)\.(mjs|cjs|js|ts|tsx|jsx|py|go|java|cs)$`)
-	testFileRe   = regexp.MustCompile(`(?i)(_test\.go$|\.test\.|\.spec\.|(^|/)testdata/|(^|/)static/|smoke-browser|fakeprovider)`)
+	testFileRe   = regexp.MustCompile(`(?i)(_test\.go$|\.test\.|\.spec\.|(^|/)testdata/|(^|/)static/|(^|/)(?:docs|examples|fixtures|e2e)/|smoke-browser|fakeprovider)`)
 	devCmdRe     = regexp.MustCompile(`(?i)^(devbox|eval|spread|contextbudget|evidenceprobe|lanescore|mock|seed|migrate)$`)
-	ignoreHostRe = regexp.MustCompile(`(?i)(^localhost$|^127\.|^10\.|^192\.168\.|^0\.0\.0\.0$|example\.test$|example\.com$|w3\.org$|acme|^get$|^post$|^put$|^delete$|^http$|^https$)`)
+	ignoreHostRe = regexp.MustCompile(`(?i)(^localhost$|^127\.|^10\.|^192\.168\.|^0\.0\.0\.0$|example\.test$|example\.com$|w3\.org$|acme|^get$|^post$|^put$|^delete$|^http$|^https$|^node\d+$|ghcr\.io$|hub\.docker\.com$|github\.com$|iana\.org$|x-access-token)`)
+
+	// Top-level directories that never denote an application service, even when they
+	// contain a Dockerfile or language manifest.
+	nonServiceDirs = map[string]bool{
+		"docs": true, "doc": true, "examples": true, "example": true,
+		"test": true, "tests": true, "e2e": true, "fixtures": true,
+		"scripts": true, "deploy": true, "deployments": true, "charts": true,
+		"helm": true, "kustomize": true, "kubernetes": true, "kubernetes-manifests": true,
+		"manifests": true, "terraform": true, "infra": true, "infra-repo": true,
+		"istio-manifests": true, "release": true, "protos": true, "web": true,
+		"static": true, "assets": true, ".github": true, "cmd": true,
+		"services": true, "src": true, "internal": true, "pkg": true, "server": true,
+	}
 
 	routeRe      = regexp.MustCompile(`(?i)(?:app|router|mux|r)\.(get|post|put|delete|patch|handlefunc)\s*\(\s*['"` + "`" + `]((?:(?:GET|POST|PUT|DELETE|PATCH)\s+)?/[^'"` + "`" + `]*)['"` + "`" + `]`)
 	urlCallRe    = regexp.MustCompile(`(?i)(?:fetch|axios\.\w+|http\.(?:Get|Post|NewRequest\w*)|requests\.(?:get|post)|httpx\.\w+)\s*\([^;\n]*?['"` + "`" + `](https?://([a-zA-Z0-9._-]+)(?::(\d+))?[^'"` + "`" + `]*)['"` + "`" + `]`)
@@ -31,6 +44,19 @@ var (
 )
 
 func probeApp(ctx context.Context, project string, files []SourceFile) ([]model.Node, []AppCall, []AppEntrypoint) {
+	// Pure IaC / GitOps / documentation repos with zero application code files
+	// produce no app nodes at all (no phantom "app" node).
+	hasCode := false
+	for _, f := range files {
+		if codeExt.MatchString(f.Path) && !testFileRe.MatchString(f.Path) {
+			hasCode = true
+			break
+		}
+	}
+	if !hasCode {
+		return nil, nil, nil
+	}
+
 	// Detect polyglot microservice layout under src/<service>/ (e.g. Online Boutique, OTel Demo)
 	// by checking whether src/<dir>/ contains its own Dockerfile or language manifest.
 	srcServiceDirs := map[string]bool{}
@@ -40,6 +66,19 @@ func probeApp(ctx context.Context, project string, files []SourceFile) ([]model.
 			base := filepath.Base(f.Path)
 			if base == "Dockerfile" || base == "go.mod" || base == "package.json" || base == "requirements.txt" || base == "pom.xml" || base == "build.gradle" || strings.HasSuffix(base, ".csproj") {
 				srcServiceDirs[parts[1]] = true
+			}
+		}
+	}
+
+	// Detect top-level microservice directories (e.g. vote/, result/, worker/, backend/)
+	// that contain their own service manifest, excluding non-service directories.
+	topServiceDirs := map[string]bool{}
+	for _, f := range files {
+		parts := strings.Split(f.Path, "/")
+		if len(parts) >= 2 && !nonServiceDirs[parts[0]] {
+			base := filepath.Base(f.Path)
+			if base == "Dockerfile" || base == "go.mod" || base == "package.json" || base == "requirements.txt" || base == "pyproject.toml" || base == "pom.xml" || base == "build.gradle" || strings.HasSuffix(base, ".csproj") {
+				topServiceDirs[parts[0]] = true
 			}
 		}
 	}
@@ -61,7 +100,9 @@ func probeApp(ctx context.Context, project string, files []SourceFile) ([]model.
 			svc = name
 		} else if len(parts) >= 3 && parts[0] == "src" && srcServiceDirs[parts[1]] {
 			svc = Slug(parts[1])
-		} else if len(parts) >= 2 && (parts[0] == "internal" || parts[0] == "pkg" || parts[0] == "src") {
+		} else if len(parts) >= 2 && topServiceDirs[parts[0]] {
+			svc = Slug(parts[0])
+		} else if len(parts) >= 2 && (parts[0] == "internal" || parts[0] == "pkg" || parts[0] == "src" || parts[0] == "server") {
 			svc = "__shared__"
 		}
 		svcFiles[svc] = append(svcFiles[svc], f)
@@ -268,18 +309,29 @@ func isService(svcID string, files []SourceFile) bool {
 	if svcID == "app" {
 		return true
 	}
+	hasCmdGo := false
+	hasServerFile := false
 	for _, f := range files {
 		base := filepath.Base(f.Path)
-		if base == "package.json" || base == "requirements.txt" || base == "Dockerfile" || base == "go.mod" || base == "pom.xml" || base == "build.gradle" || strings.HasSuffix(base, ".csproj") {
+		if base == "package.json" || base == "requirements.txt" || base == "pyproject.toml" || base == "Dockerfile" || base == "go.mod" || base == "pom.xml" || base == "build.gradle" || strings.HasSuffix(base, ".csproj") {
 			return true
 		}
+		serverFile := strings.Contains(f.Content, "http.ListenAndServe") || strings.Contains(f.Content, "http.Server") || strings.Contains(f.Content, "mux.Handle") || strings.Contains(f.Content, "chi.NewRouter") || strings.Contains(f.Content, "grpc.NewServer")
+		if serverFile {
+			hasServerFile = true
+		}
 		if strings.HasSuffix(f.Path, ".go") && !testFileRe.MatchString(f.Path) {
-			if strings.Contains(f.Content, "http.ListenAndServe") || strings.Contains(f.Content, "http.Server") || strings.Contains(f.Content, "mux.Handle") || strings.Contains(f.Content, "chi.NewRouter") || strings.Contains(f.Content, "grpc.NewServer") {
+			if serverFile {
 				return true
+			}
+			if strings.HasPrefix(f.Path, "cmd/") {
+				hasCmdGo = true
 			}
 		}
 	}
-	return false
+	// A cmd/<name> Go entrypoint counts as a service when the repo has any
+	// HTTP/gRPC server file (e.g. cmd/memos delegating to server/).
+	return hasCmdGo && hasServerFile
 }
 
 func detectFramework(files []SourceFile) string {
