@@ -249,8 +249,106 @@ func (s *Store) SetNodePlacement(ctx context.Context, nodeID, hostLabel string) 
 	return err
 }
 
+func (s *Store) UpsertNode(ctx context.Context, n model.Node) error {
+	if strings.TrimSpace(n.ID) == "" {
+		return fmt.Errorf("node id is required")
+	}
+	if n.Layer == "" {
+		n.Layer = "app"
+	}
+	if n.Label == "" {
+		n.Label = n.ID
+	}
+	b, err := json.Marshal(n)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO nodes(id, layer, node_json) VALUES(?, ?, ?) ON CONFLICT(id) DO UPDATE SET layer=excluded.layer, node_json=excluded.node_json`,
+		n.ID, n.Layer, string(b),
+	)
+	return err
+}
+
+func (s *Store) DeleteNode(ctx context.Context, nodeID string) error {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, nodeID); err != nil {
+		return err
+	}
+	// Remove any edges referencing the deleted node.
+	rows, err := s.db.QueryContext(ctx, `SELECT id, edge_json FROM edges`)
+	if err != nil {
+		return err
+	}
+	var dropIDs []string
+	for rows.Next() {
+		var id, raw string
+		if rows.Scan(&id, &raw) == nil {
+			var e model.Edge
+			if json.Unmarshal([]byte(raw), &e) == nil && (e.From == nodeID || e.To == nodeID) {
+				dropIDs = append(dropIDs, id)
+			}
+		}
+	}
+	_ = rows.Close()
+	for _, id := range dropIDs {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM edges WHERE id = ?`, id)
+	}
+	return nil
+}
+
+func (s *Store) UpsertEdge(ctx context.Context, e model.Edge) error {
+	if strings.TrimSpace(e.From) == "" || strings.TrimSpace(e.To) == "" {
+		return fmt.Errorf("edge from and to are required")
+	}
+	if e.ID == "" {
+		e.ID = fmt.Sprintf("edge-%s-%s-%s", e.From, e.To, nonEmptyStr(e.Relation, "calls"))
+	}
+	if e.Layer == "" {
+		e.Layer = "app"
+	}
+	b, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO edges(id, layer, edge_json) VALUES(?, ?, ?) ON CONFLICT(id) DO UPDATE SET layer=excluded.layer, edge_json=excluded.edge_json`,
+		e.ID, e.Layer, string(b),
+	)
+	return err
+}
+
+func (s *Store) DeleteEdge(ctx context.Context, edgeID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM edges WHERE id = ?`, edgeID)
+	return err
+}
+
+func (s *Store) UpsertGap(ctx context.Context, g model.Gap) error {
+	if strings.TrimSpace(g.ID) == "" {
+		return fmt.Errorf("gap id is required")
+	}
+	if g.Status == "" {
+		g.Status = model.StatusOpen
+	}
+	if g.Severity == "" {
+		g.Severity = "medium"
+	}
+	if g.Layer == "" {
+		g.Layer = "app"
+	}
+	g.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	return s.upsertGap(ctx, g)
+}
+
+func nonEmptyStr(v, fb string) string {
+	if strings.TrimSpace(v) != "" {
+		return v
+	}
+	return fb
+}
+
 var projectRuntimeMetaKeys = []string{
 	"project", "repo_path", "generated_at", "otel_collectors",
+	"target_stack", "enabled_mcps",
 	"k8s_namespace", "prom_url", "logs_url", "traces_url",
 	"k8s_context", "k8s_dump", "prom_targets",
 }

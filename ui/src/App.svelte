@@ -6,6 +6,22 @@
   let projects = $state([]);
   let chatMessages = $state([]);
   let showProjectModal = $state(false);
+  let showWizardModal = $state(false);
+  let showIntegrationsModal = $state(false);
+  let wizardStep = $state(1);
+  let wizName = $state('');
+  let wizStack = $state('VictoriaMetrics + Grafana');
+  let wizSources = $state([{ role: 'app', path: '' }]);
+  let wizNotes = $state('');
+  let wizAIDump = $state('');
+  let wizMCPs = $state([]);
+  let wizK8sNs = $state('');
+  let wizPromURL = $state('');
+  let wizLogsURL = $state('');
+  let wizTracesURL = $state('');
+  let integStatus = $state(null);
+  let integTargetStack = $state('');
+  let integTestResults = $state({});
   let newProjName = $state('');
   let newSourceRole = $state('gitops');
   let newSourcePath = $state('');
@@ -243,12 +259,160 @@
     }
   }
 
+  async function loadIntegrations() {
+    if (isOfflineHydrated()) return;
+    try {
+      const res = await fetch('/api/integrations/status');
+      if (!res.ok) return;
+      const d = await res.json();
+      integStatus = d.status || null;
+      integTargetStack = d.target_stack || '';
+    } catch {}
+  }
+
+  async function testRuntimeIntegration(kind, url = '', namespace = '') {
+    integTestResults = { ...integTestResults, [kind]: { loading: true } };
+    try {
+      const res = await fetch('/api/integrations/test-runtime', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind, url, namespace }),
+      });
+      const d = await res.json();
+      integTestResults = { ...integTestResults, [kind]: { ok: Boolean(d.ok), detail: d.detail || '' } };
+    } catch (e) {
+      integTestResults = { ...integTestResults, [kind]: { ok: false, detail: e.message } };
+    }
+  }
+
+  function openWizard() {
+    wizardStep = 1;
+    wizName = '';
+    wizStack = 'VictoriaMetrics + Grafana';
+    wizSources = [{ role: 'app', path: '' }];
+    wizNotes = '';
+    wizAIDump = '';
+    wizMCPs = [];
+    wizK8sNs = '';
+    wizPromURL = '';
+    wizLogsURL = '';
+    wizTracesURL = '';
+    loadIntegrations();
+    showWizardModal = true;
+  }
+
+  function openIntegrations() {
+    loadIntegrations();
+    showIntegrationsModal = true;
+  }
+
+  function toggleWizMCP(name) {
+    if (wizMCPs.includes(name)) wizMCPs = wizMCPs.filter((x) => x !== name);
+    else wizMCPs = [...wizMCPs, name];
+  }
+
+  async function startProjectWithAI() {
+    if (readOnly) { notify('Read-only mode enabled'); return; }
+    const name = wizName.trim() || 'new-project';
+    busy = 'wizard';
+    try {
+      const res = await fetch('/api/projects', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, context_notes: '' }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      await load();
+      showWizardModal = false;
+      drawerOpen = true;
+      drawerTab = 'chat';
+      const starter = wizAIDump.trim()
+        ? `Set up this new project ("${name}") from my description below. Attach any repos/URLs with add_source, set_target_stack, set_runtime_config, append_notes, run trigger_probe, and map any missing nodes/edges/journeys:\n\n${wizAIDump.trim()}`
+        : `Help me set up this new project ("${name}"). Ask me for my repo paths/URLs, target observability stack (Datadog/Grafana/Prometheus/VictoriaMetrics), and architecture notes, then autofill the project sources, context, and diagram.`;
+      chatInput = starter;
+      if (wizAIDump.trim()) {
+        await sendChat();
+      } else {
+        notify(`Project "${name}" created — describe your stack in AI Architect chat`);
+      }
+    } catch (e) {
+      notify('AI onboarding failed: ' + e.message);
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function submitWizard() {
+    if (readOnly) { notify('Read-only mode enabled'); return; }
+    if (!wizName.trim()) { notify('Enter a project name'); return; }
+    busy = 'wizard';
+    try {
+      const res = await fetch('/api/projects/wizard', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: wizName.trim(),
+          target_stack: wizStack,
+          sources: wizSources.filter((s) => s.path.trim()),
+          context_notes: wizNotes,
+          enabled_mcps: wizMCPs,
+          k8s_namespace: wizK8sNs.trim(),
+          prom_url: wizPromURL.trim(),
+          logs_url: wizLogsURL.trim(),
+          traces_url: wizTracesURL.trim(),
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      project = d.project || project;
+      projects = d.projects || projects;
+      blueprint = d.blueprint || blueprint;
+      notesDraft = project?.context_notes || '';
+      selectedNodeId = null;
+      selectedEdgeId = null;
+      selectedGapId = null;
+      selectedJourneyId = blueprint?.journeys?.[0]?.id || '';
+      showWizardModal = false;
+      activeLayer = 'overview';
+      notify(`Created & mapped project "${wizName.trim()}"`);
+      await loadRuntimeConfig();
+    } catch (e) {
+      notify('Project wizard failed: ' + e.message);
+    } finally {
+      busy = '';
+    }
+  }
+
+  function copyFixPrompt(gap) {
+    if (!gap) return;
+    const lines = [
+      `Fix observability gap \`${gap.id}\` in project \`${blueprint?.project || project?.name || 'project'}\`.`,
+      '',
+      `- **Title:** ${gap.title}`,
+      `- **Layer / Rule:** ${gap.layer} / ${gap.rule_id}`,
+      `- **Target Component:** \`${gap.target_id}\``,
+      gap.evidence_file ? `- **Evidence File:** \`${gap.evidence_file}\`` : '',
+      integTargetStack ? `- **Target Stack:** ${integTargetStack} (OpenTelemetry-first)` : '',
+      '',
+      '### Requirements',
+      '1. Make the minimal surgical change in this repository.',
+      '2. Prefer runtime-native OTLP settings for third-party images (avoid duplicate unused `OTEL_*` vars).',
+      '3. If wiring tracing, always set an explicit sampling ratio (e.g. `0.1` prod default) so root spans are not silently dropped.',
+      '4. Update any `NetworkPolicy` / `CiliumNetworkPolicy` if collector egress or Prometheus scrape ingress is blocked.',
+      '5. Never capture passwords, tokens, cookies, or authorization headers in spans or logs.',
+      '6. Provide a smoke-check command and rollback note.',
+    ].filter((l) => l !== '');
+    copyText(lines.join('\n'), 'Fix prompt');
+  }
+
   onMount(() => {
     const offline = isOfflineHydrated();
     load();
     if (!offline) {
       loadModels();
       loadRuntimeConfig();
+      loadIntegrations();
     }
   });
 
@@ -1635,9 +1799,17 @@
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="7" cy="7" r="4.2" /><path d="M10.2 10.2 14 14" /></svg>
         {#if !navCollapsed}<span class="nav-label">Inspector</span>{/if}
       </button>
+      <button class="nav-item" onclick={openWizard} title="New Project Wizard" disabled={readOnly}>
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 3v10M3 8h10" /></svg>
+        {#if !navCollapsed}<span class="nav-label">New Project</span>{/if}
+      </button>
       <button class="nav-item" onclick={() => (showProjectModal = true)} title="Project Setup">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="2.2" /><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" /></svg>
         {#if !navCollapsed}<span class="nav-label">Project Setup</span>{/if}
+      </button>
+      <button class="nav-item" onclick={openIntegrations} title="Integrations & Agent Settings">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5v3M10 2.5v3M4 5.5h8v2a4 4 0 0 1-8 0v-2ZM8 11.5V14" /></svg>
+        {#if !navCollapsed}<span class="nav-label">Integrations</span>{/if}
       </button>
     </div>
 
@@ -2589,6 +2761,9 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
           <button disabled={busy === selectedGap.id || readOnly} onclick={() => triggerVerify(selectedGap.id)}>
             {busy === selectedGap.id ? 'Checking...' : 'Verify Live'}
           </button>
+          <button onclick={() => copyFixPrompt(selectedGap)} title="Copy a ready-to-paste fix prompt for Cursor, Claude, or ChatGPT">
+            Copy Prompt
+          </button>
           <button
             class="active"
             disabled={busy === 'fix:' + selectedGap.id || selectedGap.status === 'resolved' || readOnly}
@@ -2766,6 +2941,299 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
           {/if}
           <pre class="code" style="margin-top:8px;">{lastFixResult.diff_stat}</pre>
         </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+{#if showWizardModal}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div class="modal-backdrop" onclick={() => (showWizardModal = false)}>
+    <div class="modal modal-wide" onclick={(e) => e.stopPropagation()}>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <div>
+          <strong style="font-size:15px;">New Project Onboarding</strong>
+          <div style="font-size:11px;color:var(--muted);">Attach repos (local path or Git URL), dump context, and pick your target observability stack.</div>
+        </div>
+        <button onclick={() => (showWizardModal = false)}>Close</button>
+      </div>
+
+      <div class="wizard-steps">
+        <button class={wizardStep === 1 ? 'wizard-step active' : wizardStep > 1 ? 'wizard-step done' : 'wizard-step'} onclick={() => (wizardStep = 1)}>
+          1. Project &amp; Stack
+        </button>
+        <button class={wizardStep === 2 ? 'wizard-step active' : wizardStep > 2 ? 'wizard-step done' : 'wizard-step'} onclick={() => (wizardStep = 2)}>
+          2. Repos &amp; Context
+        </button>
+        <button class={wizardStep === 3 ? 'wizard-step active' : 'wizard-step'} onclick={() => (wizardStep = 3)}>
+          3. Runtime &amp; MCPs
+        </button>
+      </div>
+
+      {#if wizardStep === 1}
+        {#if integStatus && integStatus.active_agent !== 'none'}
+          <div class="card" style="border-color:var(--brand-border);background:var(--brand-soft);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:12.5px;color:var(--brand-text);">Autofill with AI Architect ({integStatus.active_agent} detected)</strong>
+              <span class="pill ok">Fastest</span>
+            </div>
+            <div style="font-size:11.5px;color:var(--muted);margin-top:4px;">
+              Skip the manual forms — paste repo paths/URLs, cluster notes, or your target stack in plain English and let the AI Architect attach sources, run discovery, and build the diagram for you.
+            </div>
+            <textarea
+              rows="3"
+              style="margin-top:8px;"
+              placeholder="Optional: paste your repo URLs/paths, stack (e.g. VictoriaMetrics + Grafana or Datadog), and architecture notes..."
+              bind:value={wizAIDump}
+            ></textarea>
+            <div style="display:flex;justify-content:flex-end;margin-top:8px;">
+              <button class="active" disabled={busy === 'wizard' || !wizName.trim()} onclick={startProjectWithAI}>
+                {busy === 'wizard' ? 'Starting AI Architect...' : wizAIDump.trim() ? 'Create & Autofill with AI →' : 'Create & Chat with AI Architect →'}
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        <div class="card">
+          <strong style="font-size:12px;">Project Name</strong>
+          <input style="width:100%;margin-top:6px;" placeholder="e.g. checkout-platform" bind:value={wizName} />
+          <div style="margin-top:12px;">
+            <strong style="font-size:12px;">Target Observability Stack (OpenTelemetry-first)</strong>
+            <div class="stack-grid">
+              {#each [
+                { id: 'VictoriaMetrics + Grafana', desc: 'VictoriaMetrics, VictoriaLogs, VictoriaTraces + Grafana' },
+                { id: 'Prometheus + Grafana', desc: 'Prometheus, Alertmanager, Loki, Tempo + Grafana' },
+                { id: 'Datadog', desc: 'Datadog APM, Infrastructure, Logs & Monitors via OTel' },
+                { id: 'OpenTelemetry Generic', desc: 'Vendor-agnostic OTLP collector + MELT signals' },
+              ] as st (st.id)}
+                <button class={wizStack === st.id ? 'stack-chip active' : 'stack-chip'} onclick={() => (wizStack = st.id)}>
+                  <div style="font-weight:600;font-size:12px;">{st.id}</div>
+                  <div style="font-size:11px;color:var(--muted);margin-top:2px;">{st.desc}</div>
+                </button>
+              {/each}
+            </div>
+          </div>
+        </div>
+      {:else if wizardStep === 2}
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="font-size:12px;">Repositories &amp; IaC Sources (local folder or Git URL)</strong>
+            <button style="padding:2px 8px;font-size:11px;" onclick={() => (wizSources = [...wizSources, { role: 'gitops', path: '' }])}>+ Add Source</button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+            {#each wizSources as src, i (i)}
+              <div style="display:flex;gap:6px;align-items:center;">
+                <select bind:value={src.role} style="width:130px;">
+                  <option value="app">app repo</option>
+                  <option value="gitops">gitops repo</option>
+                  <option value="infra">infra repo</option>
+                  <option value="k8s_dump">k8s_dump JSON</option>
+                  <option value="prom_targets">prom_targets JSON</option>
+                </select>
+                <input
+                  style="flex:1;"
+                  placeholder="https://github.com/org/repo  or  /path/to/local/repo"
+                  bind:value={src.path}
+                />
+                {#if wizSources.length > 1}
+                  <button onclick={() => (wizSources = wizSources.filter((_, idx) => idx !== i))}>&times;</button>
+                {/if}
+              </div>
+            {/each}
+          </div>
+          <div style="margin-top:12px;">
+            <strong style="font-size:12px;">Context Dump (architecture notes, journeys, team ownership)</strong>
+            <textarea
+              rows="5"
+              style="margin-top:6px;"
+              placeholder="Paste anything code alone won't show: prod namespace, ingress/DNS flow, team ownership, external SaaS APIs, or known blind spots..."
+              bind:value={wizNotes}
+            ></textarea>
+          </div>
+        </div>
+      {:else}
+        <div class="card">
+          <strong style="font-size:12px;">Read-Only Runtime Endpoints (Optional — skip to start with static discovery)</strong>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;">
+            <input placeholder="K8s namespace (e.g. prod)" bind:value={wizK8sNs} />
+            <input placeholder="Metrics URL (http://... or k8s://ns/svc:port)" bind:value={wizPromURL} />
+            <input placeholder="Logs URL (VictoriaLogs / Loki)" bind:value={wizLogsURL} />
+            <input placeholder="Traces URL (VictoriaTraces / Jaeger)" bind:value={wizTracesURL} />
+          </div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="font-size:12px;">Detected MCP Connectors (Datadog / Grafana / AWS / GCP)</strong>
+            <button style="padding:2px 8px;font-size:11px;" onclick={() => { showWizardModal = false; openIntegrations(); }}>Configure MCPs</button>
+          </div>
+          {#if integStatus?.mcp_servers?.length}
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+              {#each integStatus.mcp_servers as m (m.name)}
+                <button
+                  class={wizMCPs.includes(m.name) ? 'active' : ''}
+                  onclick={() => toggleWizMCP(m.name)}
+                >
+                  {wizMCPs.includes(m.name) ? '✓ ' : ''}{m.name} ({m.category})
+                </button>
+              {/each}
+            </div>
+          {:else}
+            <div style="font-size:11.5px;color:var(--muted);margin-top:6px;">
+              No MCP servers detected yet. Open <strong>Integrations</strong> anytime for 1-click Datadog, Grafana, AWS, and GCP read-only MCP templates.
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <div>
+          {#if wizardStep > 1}
+            <button onclick={() => (wizardStep -= 1)}>&larr; Back</button>
+          {/if}
+        </div>
+        <div style="display:flex;gap:6px;">
+          {#if wizardStep < 3}
+            <button class="active" disabled={wizardStep === 1 && !wizName.trim()} onclick={() => (wizardStep += 1)}>
+              Next &rarr;
+            </button>
+          {:else}
+            <button class="active" disabled={busy === 'wizard' || !wizName.trim()} onclick={submitWizard}>
+              {busy === 'wizard' ? 'Cloning & Discovering...' : 'Discover & Map Project'}
+            </button>
+          {/if}
+        </div>
+      </div>
+    </div>
+  </div>
+{/if}
+
+{#if showIntegrationsModal}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div class="modal-backdrop" onclick={() => (showIntegrationsModal = false)}>
+    <div class="modal modal-wide" onclick={(e) => e.stopPropagation()}>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <div>
+          <strong style="font-size:15px;">Settings &amp; Integrations</strong>
+          <div style="font-size:11px;color:var(--muted);">Auto-detected local agents, Git/PR auth, read-only runtime connections, and MCP connectors. Secrets are never stored in SQLite.</div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button onclick={loadIntegrations}>Refresh</button>
+          <button onclick={() => (showIntegrationsModal = false)}>Close</button>
+        </div>
+      </div>
+
+      {#if integStatus}
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong style="font-size:12px;">AI Coding Agents (Auto-Detected BYOA)</strong>
+            <span class="pill {integStatus.active_agent !== 'none' ? 'ok' : 'warn'}">
+              {integStatus.active_agent !== 'none' ? `Active: ${integStatus.active_agent}` : 'Manual Prompt Mode'}
+            </span>
+          </div>
+          <div class="integ-grid">
+            {#each integStatus.agents as a (a.name)}
+              <div class="integ-item">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <strong style="font-size:12px;">{a.label}</strong>
+                  <span class="pill {a.installed ? 'ok' : ''}">{a.installed ? 'Installed' : 'Not found'}</span>
+                </div>
+                {#if a.installed}
+                  <div style="font-size:10.5px;color:var(--muted);font-family:var(--mono);word-break:break-all;">{a.path}</div>
+                {:else}
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:2px;">
+                    <code style="font-size:10.5px;color:var(--muted);">{a.install}</code>
+                    <button style="padding:2px 6px;font-size:10.5px;" onclick={() => copyText(a.install, 'Install command')}>Copy</button>
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
+          <div style="font-size:11px;color:var(--muted);margin-top:8px;">
+            Built-in OTel/sampling/PII fix prompts are embedded in the binary — works even without local <code>.agents/skills/</code>, or use <strong>Copy Prompt</strong> on any gap if no agent CLI is installed.
+          </div>
+        </div>
+
+        <div class="card">
+          <strong style="font-size:12px;">Git / PR Providers &amp; Kubernetes</strong>
+          <div class="integ-grid">
+            {#each integStatus.git_providers as gp (gp.name)}
+              <div class="integ-item">
+                <div style="display:flex;justify-content:space-between;align-items:center;">
+                  <strong style="font-size:12px;">{gp.label}</strong>
+                  <span class="pill {gp.configured ? 'ok' : 'warn'}">{gp.configured ? 'Ready' : 'Not set'}</span>
+                </div>
+                <div style="font-size:11px;color:var(--muted);">{gp.detail}</div>
+              </div>
+            {/each}
+            <div class="integ-item">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong style="font-size:12px;">Kubernetes (kubectl)</strong>
+                <span class="pill {integStatus.kubernetes?.installed ? 'ok' : ''}">{integStatus.kubernetes?.installed ? 'Installed' : 'Not found'}</span>
+              </div>
+              <div style="font-size:11px;color:var(--muted);">
+                {integStatus.kubernetes?.context ? `Context: ${integStatus.kubernetes.context}` : 'No active kube context'}
+              </div>
+              {#if integStatus.kubernetes?.installed}
+                <div style="display:flex;align-items:center;gap:6px;margin-top:4px;">
+                  <button style="padding:2px 7px;font-size:11px;" onclick={() => testRuntimeIntegration('k8s', '', runtimeNs)}>
+                    {integTestResults.k8s?.loading ? 'Testing...' : 'Test Read-Only'}
+                  </button>
+                  {#if integTestResults.k8s && !integTestResults.k8s.loading}
+                    <span style="font-size:11px;color:{integTestResults.k8s.ok ? 'var(--ok)' : 'var(--danger)'};">{integTestResults.k8s.detail}</span>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+            <div class="integ-item">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <strong style="font-size:12px;">Metrics Endpoint Test</strong>
+                <button style="padding:2px 7px;font-size:11px;" disabled={!runtimePromURL} onclick={() => testRuntimeIntegration('prom', runtimePromURL)}>
+                  {integTestResults.prom?.loading ? 'Testing...' : 'Test'}
+                </button>
+              </div>
+              <div style="font-size:11px;color:var(--muted);font-family:var(--mono);word-break:break-all;">{runtimePromURL || 'Set in Project Setup → Live Runtime Sync'}</div>
+              {#if integTestResults.prom && !integTestResults.prom.loading}
+                <div style="font-size:11px;color:{integTestResults.prom.ok ? 'var(--ok)' : 'var(--danger)'};">{integTestResults.prom.detail}</div>
+              {/if}
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+            <strong style="font-size:12px;">MCP Discovery Connectors ({integStatus.mcp_servers?.length || 0} detected)</strong>
+            {#if integStatus.mcp_config_paths?.length}
+              <span style="font-size:10.5px;color:var(--muted);font-family:var(--mono);">{integStatus.mcp_config_paths[0]}</span>
+            {/if}
+          </div>
+          {#if integStatus.mcp_servers?.length}
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+              {#each integStatus.mcp_servers as m (m.name)}
+                <span class="pill ok" title="{m.mode}: {m.target} ({m.source})">{m.name} · {m.category}</span>
+              {/each}
+            </div>
+          {/if}
+          <div style="font-size:11px;color:var(--muted);margin-top:8px;">
+            Add read-only MCP servers to <code>~/.pi/agent/mcp.json</code> or <code>.o11y-blueprint/mcp.json</code> to discover cloud &amp; vendor resources (Datadog, Grafana, AWS, GCP):
+          </div>
+          <div class="integ-grid">
+            {#each integStatus.mcp_templates || [] as tpl (tpl.id)}
+              <div class="integ-item">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                  <strong style="font-size:12px;">{tpl.name}</strong>
+                  <button style="padding:2px 7px;font-size:11px;" onclick={() => copyText(tpl.snippet, tpl.name + ' config')}>Copy MCP JSON</button>
+                </div>
+                <div style="font-size:11px;color:var(--muted);">{tpl.description}</div>
+                <div style="font-size:10.5px;color:var(--muted);font-family:var(--mono);">Env: {tpl.env_vars.join(', ')}</div>
+              </div>
+            {/each}
+          </div>
+        </div>
+      {:else}
+        <div class="card" style="color:var(--muted);font-size:12px;">Loading environment &amp; integration status...</div>
       {/if}
     </div>
   </div>

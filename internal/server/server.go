@@ -8,11 +8,15 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bismigel/o11y-blueprint/internal/chat"
+	"github.com/bismigel/o11y-blueprint/internal/integrations"
 	"github.com/bismigel/o11y-blueprint/internal/model"
 	"github.com/bismigel/o11y-blueprint/internal/probes"
 	"github.com/bismigel/o11y-blueprint/internal/remediate"
@@ -72,8 +76,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/runtime/sync", s.guardWrite(s.handleSyncRuntime))
 	mux.HandleFunc("GET /api/projects", s.handleListProjects)
 	mux.HandleFunc("POST /api/projects", s.guardWrite(s.handleCreateProject))
+	mux.HandleFunc("POST /api/projects/wizard", s.guardWrite(s.handleProjectWizard))
 	mux.HandleFunc("POST /api/projects/switch", s.guardWrite(s.handleSwitchProject))
 	mux.HandleFunc("DELETE /api/projects", s.guardWrite(s.handleDeleteProject))
+	mux.HandleFunc("GET /api/integrations/status", s.handleIntegrationsStatus)
+	mux.HandleFunc("POST /api/integrations/test-runtime", s.handleTestRuntimeIntegration)
 	mux.HandleFunc("POST /api/projects/sources", s.guardWrite(s.handleAddSource))
 	mux.HandleFunc("DELETE /api/projects/sources", s.guardWrite(s.handleRemoveSource))
 	mux.HandleFunc("POST /api/projects/notes", s.guardWrite(s.handleUpdateNotes))
@@ -645,6 +652,188 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"project": p})
+}
+
+func (s *Server) handleIntegrationsStatus(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	st := integrations.Detect(ctx, s.activeRepoPath(ctx))
+	targetStack, _ := s.Store.GetMeta(ctx, "target_stack")
+	enabledMCPsRaw, _ := s.Store.GetMeta(ctx, "enabled_mcps")
+	var enabledMCPs []string
+	if enabledMCPsRaw != "" {
+		_ = json.Unmarshal([]byte(enabledMCPsRaw), &enabledMCPs)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":       st,
+		"target_stack": targetStack,
+		"enabled_mcps": enabledMCPs,
+	})
+}
+
+func (s *Server) handleTestRuntimeIntegration(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Kind      string `json:"kind"` // k8s | prom | logs | traces
+		URL       string `json:"url"`
+		Namespace string `json:"namespace"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	tctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	if body.Kind == "k8s" {
+		args := []string{"get", "ns"}
+		if strings.TrimSpace(body.Namespace) != "" {
+			args = append(args, strings.TrimSpace(body.Namespace))
+		}
+		args = append(args, "-o", "name")
+		out, err := exec.CommandContext(tctx, "kubectl", args...).CombinedOutput()
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "detail": strings.TrimSpace(string(out))})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "detail": "kubectl read-only access confirmed"})
+		return
+	}
+
+	u := strings.TrimSpace(body.URL)
+	if u == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "detail": "URL is empty"})
+		return
+	}
+	if strings.HasPrefix(u, "k8s://") {
+		trimmed := strings.TrimPrefix(u, "k8s://")
+		parts := strings.SplitN(trimmed, "/", 2)
+		if len(parts) != 2 {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "detail": "Expected k8s://<namespace>/<service>:<port>"})
+			return
+		}
+		proxyPath := fmt.Sprintf("/api/v1/namespaces/%s/services/%s/proxy/", parts[0], parts[1])
+		out, err := exec.CommandContext(tctx, "kubectl", "get", "--raw", proxyPath).CombinedOutput()
+		if err != nil && !strings.Contains(string(out), "404") {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "detail": strings.TrimSpace(string(out))})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "detail": "Kubernetes service proxy reachable (" + trimmed + ")"})
+		return
+	}
+
+	req, err := http.NewRequestWithContext(tctx, http.MethodGet, u, nil)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "detail": err.Error()})
+		return
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "detail": err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     resp.StatusCode < 500,
+		"detail": fmt.Sprintf("HTTP %d from %s", resp.StatusCode, u),
+	})
+}
+
+func (s *Server) handleProjectWizard(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var body struct {
+		Name        string `json:"name"`
+		TargetStack string `json:"target_stack"`
+		Sources     []struct {
+			Role string `json:"role"`
+			Path string `json:"path"`
+		} `json:"sources"`
+		ContextNotes string   `json:"context_notes"`
+		EnabledMCPs  []string `json:"enabled_mcps"`
+		K8sNamespace string   `json:"k8s_namespace"`
+		PromURL      string   `json:"prom_url"`
+		LogsURL      string   `json:"logs_url"`
+		TracesURL    string   `json:"traces_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Name) == "" {
+		writeErr(w, http.StatusBadRequest, "project name is required")
+		return
+	}
+	id := probes.Slug(body.Name)
+	p, err := s.Store.EnsureProject(ctx, id, strings.TrimSpace(body.Name), body.ContextNotes)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.Store.SwitchProject(ctx, p.ID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.Store.UpdateProjectNotes(ctx, p.ID, body.ContextNotes)
+	if body.TargetStack != "" {
+		_ = s.Store.SetMeta(ctx, "target_stack", body.TargetStack)
+	}
+	if len(body.EnabledMCPs) > 0 {
+		if b, err := json.Marshal(body.EnabledMCPs); err == nil {
+			_ = s.Store.SetMeta(ctx, "enabled_mcps", string(b))
+		}
+	}
+	if body.K8sNamespace != "" {
+		_ = s.Store.SetMeta(ctx, "runtime_namespace", strings.TrimSpace(body.K8sNamespace))
+	}
+	if body.PromURL != "" {
+		_ = s.Store.SetMeta(ctx, "runtime_prom_url", strings.TrimSpace(body.PromURL))
+	}
+	if body.LogsURL != "" {
+		_ = s.Store.SetMeta(ctx, "runtime_logs_url", strings.TrimSpace(body.LogsURL))
+	}
+	if body.TracesURL != "" {
+		_ = s.Store.SetMeta(ctx, "runtime_traces_url", strings.TrimSpace(body.TracesURL))
+	}
+
+	cloneRoot := filepath.Join(os.TempDir(), "o11y-blueprint-repos", p.ID)
+	var attached int
+	for _, src := range body.Sources {
+		rawPath := strings.TrimSpace(src.Path)
+		if rawPath == "" {
+			continue
+		}
+		role := strings.TrimSpace(src.Role)
+		if role == "" {
+			role = "app"
+		}
+		resolvedPath := rawPath
+		if integrations.IsGitURL(rawPath) {
+			cloned, cerr := integrations.CloneRepo(ctx, rawPath, cloneRoot)
+			if cerr != nil {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("clone %s: %v", rawPath, cerr))
+				return
+			}
+			resolvedPath = cloned
+		}
+		if _, err := s.Store.AddSource(ctx, p.ID, role, resolvedPath); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		attached++
+	}
+
+	var bp *model.Blueprint
+	if attached > 0 {
+		bp, err = chat.ProbeProject(ctx, s.Store, p.ID, false)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "probe failed: "+err.Error())
+			return
+		}
+		_ = s.Store.SaveProjectState(ctx, p.ID)
+	} else {
+		bp, _ = s.Store.LoadBlueprint(ctx)
+	}
+	proj, _ := s.Store.ActiveProject(ctx)
+	projs, _ := s.Store.ListProjects(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"project":   proj,
+		"projects":  projs,
+		"blueprint": bp,
+	})
 }
 
 func (s *Server) handleSwitchProject(w http.ResponseWriter, r *http.Request) {

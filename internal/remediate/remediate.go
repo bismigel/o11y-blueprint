@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bismigel/o11y-blueprint/internal/graph"
+	"github.com/bismigel/o11y-blueprint/internal/integrations"
 	"github.com/bismigel/o11y-blueprint/internal/model"
 	"github.com/bismigel/o11y-blueprint/internal/probes"
 	"github.com/bismigel/o11y-blueprint/internal/store"
@@ -311,20 +312,47 @@ func gitRepoRoot(ctx context.Context, path string) (string, bool) {
 
 func defaultPiRunner(ctx context.Context, piBinary, modelSpec, wtDir string, gap model.Gap, onLog func(string)) (string, error) {
 	if piBinary == "" {
-		piBinary = "pi"
-	}
-	gapJSON, _ := json.Marshal(gap)
-	prompt := fmt.Sprintf("/skill:o11y-fix-gap Fix gap %s (%s) on %s (evidence: %s). Return the fenced JSON outcome.",
-		gap.ID, gap.Title, gap.TargetID, gap.EvidenceFile)
-	args := []string{"--no-session"}
-	if modelSpec = strings.TrimSpace(modelSpec); modelSpec != "" {
-		if i := strings.IndexByte(modelSpec, '/'); i > 0 {
-			args = append(args, "--provider", modelSpec[:i], "--model", modelSpec[i+1:])
-		} else {
-			args = append(args, "--model", modelSpec)
+		piBinary = integrations.DetectPreferredAgent()
+		if piBinary == "" {
+			return "", errors.New("no supported local coding agent found on PATH (tried: pi, claude, codex, opencode). Install pi (`npm i -g @mariozechner/pi-coding-agent`) or use Copy Fix Prompt")
 		}
 	}
-	args = append(args, "-p", prompt)
+	gapJSON, _ := json.Marshal(gap)
+	hasLocalSkill := false
+	if _, err := os.Stat(filepath.Join(wtDir, ".agents", "skills", "o11y-fix-gap", "SKILL.md")); err == nil {
+		hasLocalSkill = true
+	}
+
+	var prompt string
+	if piBinary == "pi" && hasLocalSkill {
+		prompt = fmt.Sprintf("/skill:o11y-fix-gap Fix gap %s (%s) on %s (evidence: %s). Return the fenced JSON outcome.",
+			gap.ID, gap.Title, gap.TargetID, gap.EvidenceFile)
+	} else {
+		// Use embedded optimal default skill prompt so single-binary release users
+		// get the full OTel/sampling/PII guidance in any repo and with any BYOA CLI.
+		prompt = fmt.Sprintf("%s\n\nTarget gap:\n%s\n\nFix gap %s (%s) on %s (evidence: %s) and return the fenced JSON outcome.",
+			integrations.DefaultFixGapGuidance, string(gapJSON), gap.ID, gap.Title, gap.TargetID, gap.EvidenceFile)
+	}
+
+	var args []string
+	switch filepath.Base(piBinary) {
+	case "claude":
+		args = []string{"-p", prompt}
+	case "codex":
+		args = []string{"exec", prompt}
+	case "opencode":
+		args = []string{"run", prompt}
+	default:
+		args = []string{"--no-session"}
+		if modelSpec = strings.TrimSpace(modelSpec); modelSpec != "" {
+			if i := strings.IndexByte(modelSpec, '/'); i > 0 {
+				args = append(args, "--provider", modelSpec[:i], "--model", modelSpec[i+1:])
+			} else {
+				args = append(args, "--model", modelSpec)
+			}
+		}
+		args = append(args, "-p", prompt)
+	}
 	cmd := exec.CommandContext(ctx, piBinary, args...)
 	cmd.Dir = wtDir
 	cmd.Env = append(os.Environ(),
