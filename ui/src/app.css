@@ -522,8 +522,8 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   padding: 9px 10px;
   cursor: pointer;
 }
-.gap-card:hover { border-color: var(--warn); }
-.gap-card.selected { border-color: var(--app); }
+.gap-card:hover { border-color: var(--brand-border); }
+.gap-card.selected { border-color: var(--brand); background: var(--brand-soft); }
 
 .gap-actions {
   display: flex;
@@ -967,16 +967,41 @@ textarea {
 }
 :root.light .gh-diff-table tr.row-del td.sign { color: #cf222e; }
 
-.selected-gap-sticky {
-  position: sticky;
-  top: -12px;
-  z-index: 6;
-  border-color: var(--app);
+.selected-gap-dock {
   background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid var(--brand);
+  padding: 11px 14px;
   max-height: 230px;
   overflow-y: auto;
   flex-shrink: 0;
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
+  font-size: 12px;
+}
+.selected-gap-dock-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.selected-gap-dock-kicker {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--brand-text);
+  font-weight: 700;
+}
+.selected-gap-dock-close {
+  padding: 2px 7px;
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+}
+.selected-gap-dock-close:hover {
+  color: var(--text);
+  background: var(--surface);
+  border-color: var(--border);
 }
 
 .melt-chips {

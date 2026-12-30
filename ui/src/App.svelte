@@ -1992,6 +1992,90 @@
         </button>
       </div>
 
+      {#if drawerTab === 'gaps' && selectedGap}
+        <div class="selected-gap-dock">
+          <div class="selected-gap-dock-head">
+            <span class="selected-gap-dock-kicker">Selected Gap</span>
+            <div style="display:flex;gap:4px;align-items:center;">
+              <button
+                class="btn-link compact"
+                onclick={() => (showGapDetailModal = true)}
+                title="Open full gap details, receipt, PR, and diff in a popup"
+              >
+                Expand &#8599;
+              </button>
+              <button
+                class="selected-gap-dock-close"
+                onclick={() => { selectedGapId = null; showGapDetailModal = false; }}
+                title="Close selected gap"
+                aria-label="Close selected gap"
+              >
+                &times;
+              </button>
+            </div>
+          </div>
+          <div style="font-weight:600;margin-top:5px;line-height:1.35;">{selectedGap.title}</div>
+          <div style="font-size:11px;color:var(--muted);margin-top:2px;font-family:var(--mono);word-break:break-all;">{selectedGap.id}</div>
+
+          {#if selectedGapAction}
+            <div style="margin-top:8px;">
+              {#if selectedGapAction.kind === 'branch'}
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                  <span class="pill ok">{selectedGapAction.badge}</span>
+                  <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                    <button
+                      class="btn-link compact ok"
+                      disabled={busy === 'pr:' + selectedGap.id || readOnly}
+                      onclick={() => openPRForGap(selectedGap)}
+                    >
+                      {busy === 'pr:' + selectedGap.id ? 'Pushing...' : 'Push & Open PR'}
+                    </button>
+                    <button style="padding:2px 7px;font-size:11px;" onclick={() => copyText(selectedGapAction.diffCmd, 'Diff command')}>Copy Diff</button>
+                    <button style="padding:2px 7px;font-size:11px;" onclick={() => copyText(selectedGapAction.mergeCmd, 'Merge command')}>Copy Merge</button>
+                  </div>
+                </div>
+                <div style="font-size:11px;color:var(--muted);margin-top:4px;font-family:var(--mono);word-break:break-all;">
+                  {selectedGapAction.branch}
+                </div>
+              {:else if selectedGapAction.url}
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <a
+                    class="btn-link compact {selectedGapAction.kind === 'pr' || selectedGapAction.kind === 'compare' ? 'ok' : ''}"
+                    href={selectedGapAction.url}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {selectedGapAction.label} &#8599;
+                  </a>
+                  <button style="padding:2px 7px;font-size:11px;" onclick={() => copyText(selectedGapAction.url, 'Link')}>Copy URL</button>
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          {#if selectedGap.status === 'needs_human' && selectedGap.recommendation}
+            <div style="margin-top:8px;">
+              <span class="pill warn">Human Handoff &rarr; {selectedGap.recommendation.target_team}</span>
+              <p style="margin:6px 0 4px;"><strong>Impact:</strong> {selectedGap.recommendation.impact}</p>
+              <pre class="code">{selectedGap.recommendation.exact_action}</pre>
+            </div>
+          {/if}
+
+          {#if selectedGap.verification_receipt}
+            <div style="margin-top:8px;">
+              {#if selectedGap.verification_receipt.status === 'pass'}
+                <span class="pill ok">Verified Live</span>
+              {:else}
+                <span class="pill danger">Last Check Failed</span>
+              {/if}
+              <div style="font-size:11px;color:var(--muted);margin-top:4px;line-height:1.4;">
+                {selectedGap.verification_receipt.method} · {selectedGap.verification_receipt.evidence_output}
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
       <div class="drawer-scroll">
         {#if drawerTab === 'chat'}
           <div class="chat-wrap">
@@ -2177,79 +2261,6 @@
             {/if}
           {/if}
         {:else}
-          {#if selectedGap}
-            <div class="card selected-gap-sticky">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-                <span style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;color:var(--app);font-weight:700;">Selected Gap Details</span>
-                <div style="display:flex;gap:5px;">
-                  <button class="active" onclick={() => (showGapDetailModal = true)} title="Open full gap details, receipt, PR, and diff in a popup">
-                    Expand
-                  </button>
-                  <button onclick={() => { selectedGapId = null; showGapDetailModal = false; }}>Close</button>
-                </div>
-              </div>
-              <div style="font-weight:700;margin-top:4px;">{selectedGap.title}</div>
-              <div style="font-size:11px;color:var(--muted);margin-top:2px;">{selectedGap.id}</div>
-
-              {#if selectedGapAction}
-                <div style="margin-top:8px;">
-                  {#if selectedGapAction.kind === 'branch'}
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
-                      <span class="pill ok">{selectedGapAction.badge}</span>
-                      <div style="display:flex;gap:4px;flex-wrap:wrap;">
-                        <button
-                          class="btn-link compact ok"
-                          disabled={busy === 'pr:' + selectedGap.id || readOnly}
-                          onclick={() => openPRForGap(selectedGap)}
-                        >
-                          {busy === 'pr:' + selectedGap.id ? 'Pushing...' : 'Push & Open PR'}
-                        </button>
-                        <button style="padding:2px 7px;font-size:11px;" onclick={() => copyText(selectedGapAction.diffCmd, 'Diff command')}>Copy Diff</button>
-                        <button style="padding:2px 7px;font-size:11px;" onclick={() => copyText(selectedGapAction.mergeCmd, 'Merge command')}>Copy Merge</button>
-                      </div>
-                    </div>
-                    <div style="font-size:11px;color:var(--muted);margin-top:4px;font-family:var(--mono);word-break:break-all;">
-                      {selectedGapAction.branch}
-                    </div>
-                  {:else if selectedGapAction.url}
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                      <a
-                        class="btn-link compact {selectedGapAction.kind === 'pr' || selectedGapAction.kind === 'compare' ? 'ok' : ''}"
-                        href={selectedGapAction.url}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        {selectedGapAction.label} &#8599;
-                      </a>
-                      <button style="padding:2px 7px;font-size:11px;" onclick={() => copyText(selectedGapAction.url, 'Link')}>Copy URL</button>
-                    </div>
-                  {/if}
-                </div>
-              {/if}
-
-              {#if selectedGap.status === 'needs_human' && selectedGap.recommendation}
-                <div style="margin-top:8px;">
-                  <span class="pill warn">Human Handoff &rarr; {selectedGap.recommendation.target_team}</span>
-                  <p style="margin:6px 0 4px;"><strong>Impact:</strong> {selectedGap.recommendation.impact}</p>
-                  <pre class="code">{selectedGap.recommendation.exact_action}</pre>
-                </div>
-              {/if}
-
-              {#if selectedGap.verification_receipt}
-                <div style="margin-top:8px;">
-                  {#if selectedGap.verification_receipt.status === 'pass'}
-                    <span class="pill ok">Runtime Verification Receipt (Pass)</span>
-                  {:else}
-                    <span class="pill danger">Last Runtime Check (Failed)</span>
-                  {/if}
-                  <div style="font-size:11px;color:var(--muted);margin-top:4px;">
-                    {selectedGap.verification_receipt.method} · {selectedGap.verification_receipt.evidence_output}
-                  </div>
-                </div>
-              {/if}
-            </div>
-          {/if}
-
           <div class="melt-bar">
             <button class={filterPillar === '' ? 'active' : ''} onclick={() => (filterPillar = '')}>
               All ({allGaps.length})
