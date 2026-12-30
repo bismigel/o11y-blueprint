@@ -1309,12 +1309,16 @@
   <nav class="sidenav" class:collapsed={navCollapsed}>
     <div class="sidenav-brand">
       <span class="sidenav-brand-icon" aria-hidden="true" style="display:inline-flex;align-items:center;">
-        <svg width="24" height="24" viewBox="0 0 32 32" fill="none">
-          <rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="var(--surface-2)" stroke="var(--border)" stroke-width="1.5"/>
-          <path d="M13.5 18.5L9.5 25.5M13.5 18.5L17.5 25.5M13.5 18.5V24.5" stroke="var(--text)" stroke-width="1.8" stroke-linecap="round"/>
-          <path d="M7.2 19.6L16.8 12.2L19.8 16.1L9.6 22.1Z" fill="var(--surface-2)" stroke="var(--text)" stroke-width="1.9" stroke-linejoin="round"/>
-          <path d="M15.6 13.1L18.5 16.9" stroke="var(--brand)" stroke-width="2.4" stroke-linecap="round"/>
-          <path d="M23.2 5.4L24.5 8.8L27.9 10.1L24.5 11.4L23.2 14.8L21.9 11.4L18.5 10.1L21.9 8.8Z" fill="#f2b84b"/>
+        <svg width="26" height="26" viewBox="0 0 64 64" fill="none">
+          <path d="M6 40L12 24C13.6 20.2 16.6 18.5 20.5 18.5H27C28 21.3 29.8 22.8 32 22.8C34.2 22.8 36 21.3 37 18.5H43.5C47.4 18.5 50.4 20.2 52 24L58 40H6Z" fill="#3a4152"/>
+          <rect x="24" y="34" width="16" height="9" fill="#252b38"/>
+          <circle cx="17.5" cy="41.5" r="14" fill="#252b38" stroke="#4f586e" stroke-width="1.3"/>
+          <circle cx="46.5" cy="41.5" r="14" fill="#252b38" stroke="#4f586e" stroke-width="1.3"/>
+          <circle cx="17.5" cy="41.5" r="9.6" fill="var(--brand)"/>
+          <circle cx="46.5" cy="41.5" r="9.6" fill="var(--brand)"/>
+          <path d="M12.2 39.2A5.8 5.8 0 0 1 17.5 35.7" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-opacity="0.88"/>
+          <path d="M41.2 39.2A5.8 5.8 0 0 1 46.5 35.7" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-opacity="0.88"/>
+          <path d="M52 4L54.1 10.4L60.5 12.5L54.1 14.6L52 21L49.9 14.6L43.5 12.5L49.9 10.4Z" fill="#f2b84b"/>
         </svg>
       </span>
       {#if !navCollapsed}

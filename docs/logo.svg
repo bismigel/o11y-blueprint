@@ -1,11 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <rect x="1" y="1" width="30" height="30" rx="7.5" fill="#16181d" stroke="#2e323d" stroke-width="1.5"/>
-  <!-- Tripod legs -->
-  <path d="M13.5 18.5L9.5 25.5M13.5 18.5L17.5 25.5M13.5 18.5V24.5" stroke="#dedcd5" stroke-width="1.8" stroke-linecap="round"/>
-  <!-- Telescope body angled toward the star -->
-  <path d="M7.2 19.6L16.8 12.2L19.8 16.1L9.6 22.1Z" fill="#16181d" stroke="#dedcd5" stroke-width="1.9" stroke-linejoin="round"/>
-  <!-- Rose-pink objective lens band -->
-  <path d="M15.6 13.1L18.5 16.9" stroke="#d97797" stroke-width="2.4" stroke-linecap="round"/>
-  <!-- Jiffley Labs signature 4-point gold star -->
-  <path d="M23.2 5.4L24.5 8.8L27.9 10.1L24.5 11.4L23.2 14.8L21.9 11.4L18.5 10.1L21.9 8.8Z" fill="#f2b84b"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <!-- Unified sleek binocular body -->
+  <path d="M6 40L12 24C13.6 20.2 16.6 18.5 20.5 18.5H27C28 21.3 29.8 22.8 32 22.8C34.2 22.8 36 21.3 37 18.5H43.5C47.4 18.5 50.4 20.2 52 24L58 40H6Z" fill="#3a4152"/>
+  <rect x="24" y="34" width="16" height="9" fill="#252b38"/>
+  <!-- Barrels -->
+  <circle cx="17.5" cy="41.5" r="14" fill="#252b38" stroke="#4f586e" stroke-width="1.3"/>
+  <circle cx="46.5" cy="41.5" r="14" fill="#252b38" stroke="#4f586e" stroke-width="1.3"/>
+  <!-- Rose-pink optical lenses -->
+  <circle cx="17.5" cy="41.5" r="9.6" fill="#d97797"/>
+  <circle cx="46.5" cy="41.5" r="9.6" fill="#d97797"/>
+  <!-- Subtle optical crescent glints -->
+  <path d="M12.2 39.2A5.8 5.8 0 0 1 17.5 35.7" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-opacity="0.88"/>
+  <path d="M41.2 39.2A5.8 5.8 0 0 1 46.5 35.7" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-opacity="0.88"/>
+  <!-- Jiffley Labs 4-point gold star -->
+  <path d="M52 4L54.1 10.4L60.5 12.5L54.1 14.6L52 21L49.9 14.6L43.5 12.5L49.9 10.4Z" fill="#f2b84b"/>
 </svg>
