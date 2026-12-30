@@ -15,6 +15,13 @@ First determine whether this gap can be fixed cleanly inside this repository:
   - Cloud IAM, firewall, DNS, or external SaaS configuration
   - Privileged cluster-wide DaemonSet / eBPF / node-level installation
 
+## Tracing & OTel Remediation Rules
+When fixing `otel_wiring`, `trace_enabled`, or `trace_propagation` gaps:
+1. **Prefer runtime-native config (no duplicate `OTEL_*` vars):** For third-party images (e.g. Ory Kratos/Hydra `TRACING_*`, Traefik, Envoy, Kong), configure ONLY the image's native OTLP settings. Do not duplicate generic `OTEL_EXPORTER_OTLP_*` env vars unless the pinned image actually reads them.
+2. **Always set an explicit sampling ratio:** Never rely on silent zero-default root-span samplers (for example, Ory Kratos defaults root sampling to `0`). Set an explicit production starting ratio (e.g. `0.1`, such as `TRACING_PROVIDERS_OTLP_SAMPLING_SAMPLING_RATIO: "0.1"` or `OTEL_TRACES_SAMPLER: "parentbased_traceidratio"` + `OTEL_TRACES_SAMPLER_ARG: "0.1"`).
+3. **Check NetworkPolicies / egress:** If the repo defines `NetworkPolicy` or `CiliumNetworkPolicy` for the workload, add the minimal egress rule to the OTel collector port (typically TCP `4318` or `4317`) or ingress rule for Prometheus scraping.
+4. **PII / Auth safety:** On auth, payment, or user-data workloads, never enable request-body or header capture, and call out in your summary that live spans should be inspected for credentials/tokens/cookies before enabling higher sampling.
+
 ## Output Contract
 End your response with a single JSON block fenced as ` ```json ... ``` `:
 

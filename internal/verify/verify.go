@@ -196,7 +196,7 @@ func evaluateGap(
 						}
 						return model.Receipt{
 							GapID: g.ID, Method: "k8s-dump", CheckedAt: now, Target: node.ID,
-							Status: "fail", EvidenceOutput: fmt.Sprintf("k8s-dump shows no OTEL_EXPORTER_OTLP_ENDPOINT or auto-inject on %s/%s", it.Kind, it.Metadata.Name),
+							Status: "fail", EvidenceOutput: fmt.Sprintf("k8s-dump shows no OTLP env (OTEL_* or native TRACING_PROVIDERS_OTLP_*) or auto-inject on %s/%s", it.Kind, it.Metadata.Name),
 						}, true
 					}
 				}
@@ -433,7 +433,8 @@ type k8sItem struct {
 		TLS        []any `json:"tls"`
 		Containers []struct {
 			Env []struct {
-				Name string `json:"name"`
+				Name  string `json:"name"`
+				Value string `json:"value"`
 			} `json:"env"`
 			ReadinessProbe any `json:"readinessProbe"`
 			Resources      struct {
@@ -447,7 +448,8 @@ type k8sItem struct {
 			Spec struct {
 				Containers []struct {
 					Env []struct {
-						Name string `json:"name"`
+						Name  string `json:"name"`
+						Value string `json:"value"`
 					} `json:"env"`
 					ReadinessProbe any `json:"readinessProbe"`
 					Resources      struct {
@@ -467,7 +469,7 @@ func (k k8sItem) hasOTelWiring() bool {
 	}
 	for _, c := range k.Spec.Template.Spec.Containers {
 		for _, e := range c.Env {
-			if e.Name == "OTEL_EXPORTER_OTLP_ENDPOINT" || e.Name == "OTEL_SERVICE_NAME" {
+			if probes.IsOTelEnv(e.Name, e.Value) {
 				return true
 			}
 		}

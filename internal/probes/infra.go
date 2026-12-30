@@ -355,7 +355,7 @@ func k8sInfraToNode(d k8sInfraDoc, source string, runtimeDump bool) (model.Node,
 		for _, env := range c.Env {
 			ename := strings.ToUpper(env.Name)
 			eval := strings.TrimSpace(env.Value)
-			if ename == "OTEL_EXPORTER_OTLP_ENDPOINT" || ename == "OTEL_SERVICE_NAME" || ename == "COLLECTOR_SERVICE_ADDR" || (ename == "ENABLE_TRACING" && (eval == "1" || strings.EqualFold(eval, "true"))) {
+			if IsOTelEnv(ename, eval) {
 				obs.OTelWired = true
 				obs.Evidence["otel_wiring"] = source + ":1"
 			}
@@ -576,7 +576,7 @@ func parseCompose(f SourceFile) ([]model.Node, []AppCall) {
 		for _, kv := range composeEnv(svc.Environment) {
 			ename := strings.ToUpper(kv[0])
 			eval := strings.TrimSpace(kv[1])
-			if ename == "OTEL_EXPORTER_OTLP_ENDPOINT" || ename == "OTEL_SERVICE_NAME" || ename == "COLLECTOR_SERVICE_ADDR" {
+			if IsOTelEnv(ename, eval) {
 				obs.OTelWired = true
 				obs.Evidence["otel_wiring"] = f.Path + ":1"
 			}
@@ -732,4 +732,28 @@ func composeDependsOn(dep any) []string {
 		sort.Strings(out)
 	}
 	return out
+}
+
+// IsOTelEnv reports whether an environment variable name/value pair configures
+// OpenTelemetry or vendor-native OTLP trace export (e.g. Ory Kratos TRACING_PROVIDERS_OTLP_*).
+func IsOTelEnv(name, val string) bool {
+	ename := strings.ToUpper(strings.TrimSpace(name))
+	eval := strings.TrimSpace(val)
+	switch ename {
+	case "OTEL_EXPORTER_OTLP_ENDPOINT",
+		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+		"OTEL_SERVICE_NAME",
+		"COLLECTOR_SERVICE_ADDR",
+		"TRACING_PROVIDERS_OTLP_SERVER_URL",
+		"TRACING_PROVIDERS_OTLP_ENDPOINT":
+		return true
+	case "ENABLE_TRACING":
+		return eval == "1" || strings.EqualFold(eval, "true")
+	case "TRACING_PROVIDER":
+		return strings.EqualFold(eval, "otel") || strings.EqualFold(eval, "otlp")
+	}
+	if strings.Contains(ename, "OTLP") && (strings.HasSuffix(ename, "_ENDPOINT") || strings.HasSuffix(ename, "_URL")) {
+		return true
+	}
+	return false
 }

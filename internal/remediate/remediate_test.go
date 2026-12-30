@@ -222,3 +222,34 @@ func TestAgentFixAndHumanFallbackPaths(t *testing.T) {
 		t.Fatalf("SQLite did not persist needs_human recommendation: %+v", gB)
 	}
 }
+
+func TestIsOTelEnvAndPRBody(t *testing.T) {
+	// Vendor-native OTLP vars (e.g. Ory Kratos) must be recognized without requiring duplicate OTEL_* vars.
+	for _, tc := range []struct {
+		name, val string
+		want      bool
+	}{
+		{"TRACING_PROVIDER", "otel", true},
+		{"TRACING_PROVIDERS_OTLP_SERVER_URL", "otel-collector.observability.svc:4318", true},
+		{"OTEL_EXPORTER_OTLP_ENDPOINT", "http://otel:4318", true},
+		{"CUSTOM_OTLP_TRACE_ENDPOINT", "http://otel:4318", true},
+		{"TRACING_PROVIDER", "jaeger", false},
+		{"DATABASE_URL", "postgres://db:5432", false},
+	} {
+		if got := probes.IsOTelEnv(tc.name, tc.val); got != tc.want {
+			t.Errorf("IsOTelEnv(%q, %q) = %v, want %v", tc.name, tc.val, got, tc.want)
+		}
+	}
+
+	body := remediate.BuildPRBody(model.Gap{
+		ID:       "infra:infra-deployment-kratos:otel_wiring",
+		Layer:    "infra",
+		RuleID:   "otel_wiring",
+		TargetID: "infra-deployment-kratos",
+	}, "o11y/fix-infra-infra-deployment-kratos-otel-wiring")
+	for _, must := range []string{"sampling ratio", "traceparent", "credentials", "Rollback"} {
+		if !strings.Contains(body, must) {
+			t.Errorf("PR body missing %q:\n%s", must, body)
+		}
+	}
+}
