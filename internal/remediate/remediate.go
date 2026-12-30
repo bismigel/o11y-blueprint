@@ -23,6 +23,7 @@ import (
 
 type Options struct {
 	RepoPath  string
+	ForceRepo bool // when true, use RepoPath directly without resolveTargetRepo
 	GapID     string
 	Model     string // optional "provider/model" override for pi
 	Store     *store.Store
@@ -41,6 +42,7 @@ type Result struct {
 	PRURL          string                `json:"pr_url,omitempty"`
 	Summary        string                `json:"summary,omitempty"`
 	DiffStat       string                `json:"diff_stat,omitempty"`
+	DiffPatch      string                `json:"diff_patch,omitempty"`
 	ProofPassed    bool                  `json:"proof_passed,omitempty"`
 	Recommendation *model.Recommendation `json:"recommendation,omitempty"`
 	Output         string                `json:"output,omitempty"`
@@ -77,7 +79,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	if repoPath == "" {
 		repoPath = "."
 	}
-	if opts.RepoPath == "" || strings.HasPrefix(gap.EvidenceFile, "iac/") {
+	if !opts.ForceRepo && (opts.RepoPath == "" || strings.HasPrefix(gap.EvidenceFile, "iac/")) {
 		repoPath = resolveTargetRepo(ctx, opts.Store, repoPath, *gap)
 	}
 	repoAbs, err := filepath.Abs(repoPath)
@@ -103,7 +105,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			opts.OnLog(line)
 		}
 	}
-	emit("Creating isolated git worktree on branch " + branch + "...")
+	emit("[step:worktree] Creating isolated git worktree on branch " + branch + " in " + repoAbs + "...")
 	if out, err := runGit(tctx, repoAbs, "worktree", "add", "-B", branch, wtDir, "HEAD"); err != nil {
 		return nil, fmt.Errorf("git worktree add: %w (%s)", err, strings.TrimSpace(out))
 	}
@@ -118,7 +120,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}()
 
-	emit("Running pi (/skill:o11y-fix-gap) on " + gap.TargetID + "...")
+	emit("[step:agent] Running pi (/skill:o11y-fix-gap) on " + gap.TargetID + "...")
 	var rawOut string
 	if opts.PiRunner != nil {
 		rawOut, err = opts.PiRunner(tctx, wtDir, *gap)
@@ -158,9 +160,13 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		diffStat, _ = runGit(tctx, wtDir, "status", "--short")
 	}
 	diffStat = strings.TrimSpace(diffStat)
+	diffPatch, _ := runGit(tctx, wtDir, "diff")
+	if len(diffPatch) > 32000 {
+		diffPatch = diffPatch[:32000] + "\n... (diff truncated)"
+	}
 
 	// Path A: Deterministic proof check — re-scan worktree to verify gap disappeared.
-	emit("Running deterministic proof re-scan on worktree...")
+	emit("[step:proof] Running deterministic proof re-scan on worktree...")
 	rawDisc, err := probes.Run(tctx, probes.Options{RepoPath: wtDir})
 	if err != nil {
 		return nil, fmt.Errorf("proof re-scan failed: %w", err)
@@ -197,6 +203,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			Branch:         branch,
 			Summary:        outcome.Summary,
 			DiffStat:       diffStat,
+			DiffPatch:      strings.TrimSpace(diffPatch),
 			ProofPassed:    false,
 			Recommendation: &rec,
 			Output:         rawOut,
@@ -204,7 +211,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	// Proof check passed -> commit on branch / open Draft PR, and set agent_in_progress.
-	emit("Proof check passed! Committing fix to " + branch + "...")
+	emit("[step:commit] Proof check passed! Committing fix to " + branch + "...")
 	creator := opts.PRCreator
 	if creator == nil {
 		creator = defaultPRCreator
@@ -225,6 +232,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		PRURL:       prURL,
 		Summary:     outcome.Summary,
 		DiffStat:    diffStat,
+		DiffPatch:   strings.TrimSpace(diffPatch),
 		ProofPassed: true,
 		Output:      rawOut,
 	}, nil

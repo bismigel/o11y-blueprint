@@ -275,8 +275,9 @@ func (s *Server) activeRepoPath(ctx context.Context) string {
 
 func (s *Server) handleFix(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		GapID string `json:"gap_id"`
-		Model string `json:"model"`
+		GapID    string `json:"gap_id"`
+		Model    string `json:"model"`
+		RepoPath string `json:"repo_path"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.GapID == "" {
 		writeErr(w, http.StatusBadRequest, "gap_id is required")
@@ -286,14 +287,20 @@ func (s *Server) handleFix(w http.ResponseWriter, r *http.Request) {
 		body.Model, _ = s.Store.GetMeta(r.Context(), "pi_model")
 	}
 	log.Printf("[fix] start gap=%s model=%s repo=%s", body.GapID, body.Model, s.RepoPath)
-	res, err := remediate.Run(r.Context(), remediate.Options{
-		RepoPath:  s.activeRepoPath(r.Context()),
+	runOpts := remediate.Options{
 		GapID:     body.GapID,
 		Model:     body.Model,
 		Store:     s.Store,
 		PiRunner:  s.PiRunner,
 		PRCreator: s.PRCreator,
-	})
+	}
+	if rp := strings.TrimSpace(body.RepoPath); rp != "" {
+		runOpts.RepoPath = rp
+		runOpts.ForceRepo = true
+	} else {
+		runOpts.RepoPath = s.activeRepoPath(r.Context())
+	}
+	res, err := remediate.Run(r.Context(), runOpts)
 	if errors.Is(err, store.ErrNotFound) {
 		log.Printf("[fix] not found gap=%s", body.GapID)
 		writeErr(w, http.StatusNotFound, "gap not found")
@@ -310,8 +317,9 @@ func (s *Server) handleFix(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleFixStream(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		GapID string `json:"gap_id"`
-		Model string `json:"model"`
+		GapID    string `json:"gap_id"`
+		Model    string `json:"model"`
+		RepoPath string `json:"repo_path"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.GapID == "" {
 		writeErr(w, http.StatusBadRequest, "gap_id is required")
@@ -340,8 +348,7 @@ func (s *Server) handleFixStream(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[fix-stream] start gap=%s model=%q", body.GapID, body.Model)
 	sendEvent("log", map[string]string{"line": "Starting agent fix for " + body.GapID + "..."})
-	res, err := remediate.Run(r.Context(), remediate.Options{
-		RepoPath:  s.activeRepoPath(r.Context()),
+	runOpts := remediate.Options{
 		GapID:     body.GapID,
 		Model:     body.Model,
 		Store:     s.Store,
@@ -350,7 +357,14 @@ func (s *Server) handleFixStream(w http.ResponseWriter, r *http.Request) {
 		OnLog: func(line string) {
 			sendEvent("log", map[string]string{"line": line})
 		},
-	})
+	}
+	if rp := strings.TrimSpace(body.RepoPath); rp != "" {
+		runOpts.RepoPath = rp
+		runOpts.ForceRepo = true
+	} else {
+		runOpts.RepoPath = s.activeRepoPath(r.Context())
+	}
+	res, err := remediate.Run(r.Context(), runOpts)
 	if err != nil {
 		log.Printf("[fix-stream] error gap=%s err=%v", body.GapID, err)
 		sendEvent("error", map[string]string{"error": err.Error()})
