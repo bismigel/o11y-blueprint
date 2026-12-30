@@ -39,7 +39,7 @@ var (
 	tracePropRe  = regexp.MustCompile(`(?i)\b(?:traceparent|otel\.GetTextMapPropagator|propagation\.Inject|opentelemetry\.propagate|W3CTraceContextPropagator|otelgrpc|OpenTelemetry\.Context\.Propagation)\b`)
 
 	logsRe    = regexp.MustCompile(`(?i)\b(?:log/slog|slog\.NewJSONHandler|pino|winston|bunyan|zerolog|zap\.New|logrus|structlog|logging\.getLogger|LogManager\.getLogger|org\.apache\.logging\.log4j|org\.slf4j|ILogger|Microsoft\.Extensions\.Logging)\b`)
-	metricsRe = regexp.MustCompile(`(?i)\b(?:prom-client|prometheus_client|client_golang/prometheus|promauto\.New|prometheus\.NewCounter|prometheus\.NewHistogram|otel\.Meter|AddMeter|MeterProvider|io\.opentelemetry\.api\.metrics)\b`)
+	metricsRe = regexp.MustCompile(`(?i)(?:\b(?:prom-client|prometheus_client|client_golang/prometheus|promauto\.New|prometheus\.NewCounter|prometheus\.NewHistogram|otel\.Meter|AddMeter|MeterProvider|io\.opentelemetry\.api\.metrics|http_requests_total|http_request_duration_seconds|request_duration_seconds)\b|#\s*TYPE\s+\w+\s+(?:counter|histogram|gauge|summary))`)
 	tracingRe = regexp.MustCompile(`(?i)\b(?:@opentelemetry/|opentelemetry\.trace|opentelemetry\.sdk|opentelemetry\.instrumentation|go\.opentelemetry\.io/otel|io\.opentelemetry|OpenTelemetry\.Trace|AddOpenTelemetry|otelgrpc|telemetry\.Instrument|tracer\.Start|traceparent)\b`)
 )
 

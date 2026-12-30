@@ -1825,8 +1825,15 @@
               {#if lastFixResult?.summary}
                 <div style="margin-top:5px;font-size:11px;">{lastFixResult.summary}</div>
               {/if}
+              {#if lastFixResult?.repo_path}
+                <div style="margin-top:4px;font-size:11px;color:var(--muted);">Repo: <code>{lastFixResult.repo_path}</code></div>
+              {/if}
               {#if lastFixResult?.diff_stat}
                 <pre class="code" style="margin-top:6px;">{lastFixResult.diff_stat}</pre>
+              {/if}
+              {#if lastFixResult?.pr_url?.startsWith('branch:')}
+                <pre class="code" style="margin-top:6px;">git -C {lastFixResult.repo_path || '.'} diff HEAD..{lastFixResult.pr_url.slice(7)}
+git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</pre>
               {/if}
             </div>
           {/if}
@@ -1852,8 +1859,17 @@
                 </div>
               {:else if selectedGap.pr_url}
                 <div style="margin-top:8px;">
-                  <span class="pill warn">Draft PR:</span>
-                  <a href={selectedGap.pr_url} target="_blank" rel="noreferrer" style="color:var(--app);">{selectedGap.pr_url}</a>
+                  {#if selectedGap.pr_url.startsWith('branch:')}
+                    <span class="pill ok">Local Branch Fix Ready</span>
+                    <div style="font-size:11px;color:var(--muted);margin-top:5px;">
+                      Committed on branch <code>{selectedGap.pr_url.slice(7)}</code> (your current branch was not modified):
+                    </div>
+                    <pre class="code" style="margin-top:5px;">git diff HEAD..{selectedGap.pr_url.slice(7)}
+git merge {selectedGap.pr_url.slice(7)}</pre>
+                  {:else}
+                    <span class="pill warn">Draft PR:</span>
+                    <a href={selectedGap.pr_url} target="_blank" rel="noreferrer" style="color:var(--app);">{selectedGap.pr_url}</a>
+                  {/if}
                 </div>
               {/if}
             </div>

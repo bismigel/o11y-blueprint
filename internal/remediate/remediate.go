@@ -36,6 +36,7 @@ type Options struct {
 type Result struct {
 	GapID          string                `json:"gap_id"`
 	Status         string                `json:"status"` // agent_in_progress | needs_human | open
+	RepoPath       string                `json:"repo_path,omitempty"`
 	Branch         string                `json:"branch,omitempty"`
 	PRURL          string                `json:"pr_url,omitempty"`
 	Summary        string                `json:"summary,omitempty"`
@@ -106,11 +107,15 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	if out, err := runGit(tctx, repoAbs, "worktree", "add", "-B", branch, wtDir, "HEAD"); err != nil {
 		return nil, fmt.Errorf("git worktree add: %w (%s)", err, strings.TrimSpace(out))
 	}
+	var cleanupBranch bool
 	defer func() {
 		cleanCtx, cancelClean := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancelClean()
 		_, _ = runGit(cleanCtx, repoAbs, "worktree", "remove", "--force", wtDir)
 		_ = os.RemoveAll(wtDir)
+		if cleanupBranch {
+			_, _ = runGit(cleanCtx, repoAbs, "branch", "-D", branch)
+		}
 	}()
 
 	emit("Running pi (/skill:o11y-fix-gap) on " + gap.TargetID + "...")
@@ -128,6 +133,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	// Path B: Automatic Human Fallback (needs_human) — abort without pushing.
 	if outcome.Outcome == "needs_human" {
+		cleanupBranch = true
 		rec := model.Recommendation{
 			TargetTeam:  nonEmpty(outcome.TargetTeam, defaultTeamForLayer(gap.Layer)),
 			Impact:      nonEmpty(outcome.Impact, fmt.Sprintf("Gap %s affects %s (%s)", gap.ID, gap.TargetID, gap.Title)),
@@ -139,12 +145,22 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		return &Result{
 			GapID:          gap.ID,
 			Status:         model.StatusNeedsHuman,
+			RepoPath:       repoAbs,
+			Summary:        outcome.Summary,
 			Recommendation: &rec,
 			Output:         rawOut,
 		}, nil
 	}
 
+	// Capture diff stat before proof check so both pass and fail paths report what the agent changed.
+	diffStat, _ := runGit(tctx, wtDir, "diff", "--stat")
+	if strings.TrimSpace(diffStat) == "" {
+		diffStat, _ = runGit(tctx, wtDir, "status", "--short")
+	}
+	diffStat = strings.TrimSpace(diffStat)
+
 	// Path A: Deterministic proof check — re-scan worktree to verify gap disappeared.
+	emit("Running deterministic proof re-scan on worktree...")
 	rawDisc, err := probes.Run(tctx, probes.Options{RepoPath: wtDir})
 	if err != nil {
 		return nil, fmt.Errorf("proof re-scan failed: %w", err)
@@ -158,34 +174,44 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 	if stillPresent {
-		// Agent tried to fix in-repo but proof gate still sees the gap -> fall back to needs_human.
+		// Agent tried to fix in-repo but proof gate still sees the gap -> discard empty branch and fall back to needs_human.
+		cleanupBranch = true
+		impact := fmt.Sprintf("Automated fix attempt did not satisfy proof check for %s (%s)", gap.ID, gap.Title)
+		if outcome.Summary != "" {
+			impact += ". Agent reported: " + outcome.Summary
+		}
+		action := fmt.Sprintf("Inspect %s and manually implement: %s", nonEmpty(gap.EvidenceFile, gap.TargetID), gap.Title)
+		if diffStat != "" {
+			action += "\n\nUncommitted files touched by agent (discarded):\n" + diffStat
+		}
 		rec := model.Recommendation{
 			TargetTeam:  defaultTeamForLayer(gap.Layer),
-			Impact:      fmt.Sprintf("Automated fix attempt did not resolve %s (%s)", gap.ID, gap.Title),
-			ExactAction: fmt.Sprintf("Inspect %s and manually implement: %s", nonEmpty(gap.EvidenceFile, gap.TargetID), gap.Title),
+			Impact:      impact,
+			ExactAction: action,
 		}
 		_, _ = opts.Store.SetNeedsHuman(ctx, gap.ID, rec)
 		return &Result{
 			GapID:          gap.ID,
 			Status:         model.StatusNeedsHuman,
+			RepoPath:       repoAbs,
 			Branch:         branch,
+			Summary:        outcome.Summary,
+			DiffStat:       diffStat,
 			ProofPassed:    false,
 			Recommendation: &rec,
 			Output:         rawOut,
 		}, nil
 	}
 
-	// Proof check passed -> capture diff stat, open Draft PR, and set agent_in_progress.
-	diffStat, _ := runGit(tctx, wtDir, "diff", "--stat")
-	if strings.TrimSpace(diffStat) == "" {
-		diffStat, _ = runGit(tctx, wtDir, "status", "--short")
-	}
+	// Proof check passed -> commit on branch / open Draft PR, and set agent_in_progress.
+	emit("Proof check passed! Committing fix to " + branch + "...")
 	creator := opts.PRCreator
 	if creator == nil {
 		creator = defaultPRCreator
 	}
 	prURL, err := creator(tctx, wtDir, branch, *gap)
 	if err != nil {
+		cleanupBranch = true
 		return nil, fmt.Errorf("open draft PR: %w", err)
 	}
 	if _, err := opts.Store.SetAgentInProgress(ctx, gap.ID, prURL); err != nil {
@@ -194,10 +220,11 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	return &Result{
 		GapID:       gap.ID,
 		Status:      model.StatusAgentInProgress,
+		RepoPath:    repoAbs,
 		Branch:      branch,
 		PRURL:       prURL,
 		Summary:     outcome.Summary,
-		DiffStat:    strings.TrimSpace(diffStat),
+		DiffStat:    diffStat,
 		ProofPassed: true,
 		Output:      rawOut,
 	}, nil
