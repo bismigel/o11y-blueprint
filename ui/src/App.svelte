@@ -67,6 +67,8 @@
   let fixLiveLines = $state([]);
   let lastFixResult = $state(null);
   let toast = $state('');
+  let readOnly = $state(false);
+  let snapshots = $state([]);
   let runtimeNs = $state('');
   let runtimePromURL = $state('');
   let runtimeLogsURL = $state('');
@@ -90,7 +92,29 @@
     setTimeout(() => { if (toast === msg) toast = ''; }, 4000);
   }
 
+  function isOfflineHydrated() {
+    return typeof window !== 'undefined' && Boolean(window.__BLUEPRINT_DATA__);
+  }
+
   async function load() {
+    if (isOfflineHydrated()) {
+      // Zero-API offline mode: hydrate from the static snapshot embedded in the page.
+      const d = window.__BLUEPRINT_DATA__;
+      blueprint = d.blueprint || null;
+      snapshots = d.snapshots || [];
+      readOnly = true;
+      project = d.project || null;
+      projects = d.projects || [];
+      chatMessages = d.messages || [];
+      if (project) notesDraft = project.context_notes || '';
+      if (blueprint?.journeys?.length && !selectedJourneyId) {
+        selectedJourneyId = blueprint.journeys[0].id;
+      }
+      if (!blueprint?.journeys?.length) {
+        netSubMode = 'host_flows';
+      }
+      return;
+    }
     try {
       const res = await fetch('/api/blueprint');
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -99,6 +123,8 @@
       project = data.project || null;
       projects = data.projects || [];
       chatMessages = data.messages || [];
+      readOnly = Boolean(data.readonly);
+      snapshots = data.snapshots || [];
       if (project) notesDraft = project.context_notes || '';
       if (blueprint?.journeys?.length && !selectedJourneyId) {
         selectedJourneyId = blueprint.journeys[0].id;
@@ -193,7 +219,14 @@
     }
   }
 
-  onMount(() => { load(); loadModels(); loadRuntimeConfig(); });
+  onMount(() => {
+    const offline = isOfflineHydrated();
+    load();
+    if (!offline) {
+      loadModels();
+      loadRuntimeConfig();
+    }
+  });
 
   const hasK8s = $derived(
     (blueprint?.nodes || []).some((n) => n.layer === 'infra' && n.platform === 'kubernetes')
@@ -522,6 +555,107 @@
     }
     return out;
   });
+
+  // Precomputed MELT state per node (replaces deprecated {@const} tags in templates).
+  const nodeMelts = $derived.by(() => {
+    const m = new Map();
+    for (const n of blueprint?.nodes || []) m.set(n.id, nodeMelt(n));
+    return m;
+  });
+
+  // MELT overview cards with precomputed percentages (replaces {@const} in the each block).
+  const meltCards = $derived(
+    ['M', 'E', 'L', 'T'].map((k) => {
+      const m = meltOverview[k];
+      return {
+        k,
+        m,
+        pctVer: m.total ? Math.round((m.verified / m.total) * 100) : 0,
+        pctCfg: m.total ? Math.round((m.configured / m.total) * 100) : 0,
+      };
+    })
+  );
+
+  // Chronological overall-score sparkline points (snapshots arrive oldest-first).
+  const sparkPoints = $derived.by(() => {
+    const snaps = snapshots || [];
+    if (snaps.length < 2) return '';
+    const W = 220, H = 48, PAD = 4;
+    const vals = snaps.map((s) => Math.max(0, Math.min(100, s.overall ?? 0)));
+    const min = Math.min(...vals);
+    const max = Math.max(...vals);
+    const span = max - min || 1;
+    return vals
+      .map((v, i) => {
+        const x = PAD + (i * (W - PAD * 2)) / (vals.length - 1);
+        const y = H - PAD - ((v - min) / span) * (H - PAD * 2);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(' ');
+  });
+
+  // Client-side Markdown summary, used in zero-API offline mode (mirrors GET /api/export/markdown).
+  function buildMarkdownSummary() {
+    const bp = blueprint || {};
+    const sc = bp.score || { overall: 0, app: 0, infra: 0, network: 0, resolved_checks: 0, implemented_checks: 0, open_gaps: 0, needs_human_gaps: 0 };
+    const name = project?.name || bp.project || 'Project';
+    const prioRank = { P0: 0, P1: 1, P2: 2 };
+    const open = allGaps
+      .filter((g) => g.status !== 'resolved')
+      .slice()
+      .sort((a, b) => {
+        const pa = prioRank[a.priority] ?? 2;
+        const pb = prioRank[b.priority] ?? 2;
+        if (pa !== pb) return pa - pb;
+        if (a.quick_win !== b.quick_win) return a.quick_win ? -1 : 1;
+        return a.title.localeCompare(b.title);
+      })
+      .slice(0, 10);
+    const out = [];
+    out.push(`# Observability Overview — ${name}`, '');
+    out.push('## Validated Score', '');
+    out.push(`- Overall: **${sc.overall ?? 0}%** (proven live by runtime verification)`);
+    out.push(`- App layer: ${sc.app ?? 0}% · Infra layer: ${sc.infra ?? 0}% · Network layer: ${sc.network ?? 0}%`);
+    out.push(`- Checks: ${sc.resolved_checks ?? 0} resolved live, ${sc.implemented_checks ?? 0} configured awaiting proof, ${sc.open_gaps ?? 0} open gaps (${sc.needs_human_gaps ?? 0} need a human)`, '');
+    out.push('## MELT Coverage', '');
+    out.push('| Pillar | Verified live | Configured | Total |', '| --- | --- | --- | --- |');
+    for (const k of ['M', 'E', 'L', 'T']) {
+      const m = meltOverview[k];
+      out.push(`| ${k} · ${pillarName(k)} | ${m.verified} | ${m.configured} | ${m.total} |`);
+    }
+    out.push('', '## Key User Journeys', '');
+    const js = bp.journeys || [];
+    if (!js.length) {
+      out.push('No user journeys mapped yet.', '');
+    } else {
+      for (const j of js) out.push(`- **${j.name}**: ${(j.steps || []).join(' → ')}`);
+      out.push('');
+    }
+    out.push('## Top Open Gaps', '');
+    if (!open.length) {
+      out.push('No open gaps — all checks resolved.');
+    } else {
+      open.forEach((g, i) => out.push(`${i + 1}. **[${g.priority || 'P2'}/${g.layer}]** ${g.title} (on \`${g.target_id}\`, status: ${g.status})`));
+    }
+    return out.join('\n');
+  }
+
+  async function copyMarkdown() {
+    try {
+      let md;
+      if (isOfflineHydrated()) {
+        md = buildMarkdownSummary();
+      } else {
+        const res = await fetch('/api/export/markdown');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        md = await res.text();
+      }
+      await navigator.clipboard.writeText(md);
+      notify('Markdown summary copied to clipboard');
+    } catch (e) {
+      notify('Copy failed: ' + e.message);
+    }
+  }
 
   const overviewSummary = $derived.by(() => {
     const score = blueprint?.score || { overall: 0, app: 0, infra: 0, network: 0, total_checks: 0, resolved_checks: 0, implemented_checks: 0, open_gaps: 0, needs_human_gaps: 0 };
@@ -1044,19 +1178,22 @@
         <span class="pill infra">Infra {blueprint.score.infra}%</span>
         <span class="pill network">Net {blueprint.score.network}%</span>
       {/if}
+      {#if readOnly}
+        <span class="pill warn" title="Server is running in read-only mode: mutating actions are disabled">Read-only</span>
+      {/if}
       {#if blueprint?.otel_collectors?.length}
         <span class="pill ok" title={blueprint.otel_collectors.join(', ')}>OTel Agent ({blueprint.otel_collectors.length})</span>
       {:else if blueprint}
         <span class="pill warn" title="No OTel Collector detected in attached repos">No OTel Agent</span>
       {/if}
       <button
-        disabled={busy === 'sync'}
+        disabled={busy === 'sync' || readOnly}
         onclick={() => (runtimeNs || runtimePromURL ? syncRuntime() : (showProjectModal = true))}
         title="Read-only kubectl placement + Prometheus/VictoriaMetrics target sync"
       >
         {busy === 'sync' ? 'Syncing...' : 'Sync Cluster'}
       </button>
-      <button disabled={busy === 'all'} onclick={() => triggerVerify('')}>
+      <button disabled={busy === 'all' || readOnly} onclick={() => triggerVerify('')}>
         {busy === 'all' ? 'Verifying...' : 'Verify All'}
       </button>
       <button onclick={toggleTheme}>{lightTheme ? 'Dark' : 'Light'}</button>
@@ -1078,6 +1215,9 @@
               <button onclick={() => { activeLayer = 'app'; }}>Explore User Journeys</button>
               <button onclick={() => { drawerTab = 'gaps'; quickWinsOnly = true; }}>
                 View Quick Wins ({overviewSummary.quickWins.length})
+              </button>
+              <button onclick={copyMarkdown} title="Copy a plain-English Markdown summary to the clipboard">
+                Copy Markdown Summary
               </button>
             </div>
           </div>
@@ -1106,26 +1246,37 @@
           </div>
         </div>
 
+        {#if snapshots.length >= 2}
+          <div class="ov-card ov-spark-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <h3 class="ov-section-title" style="margin-top:0;">Score Trend</h3>
+              <span style="font-size:11px;color:var(--muted);">
+                {snapshots.length} snapshots · latest {snapshots[snapshots.length - 1].overall}%
+              </span>
+            </div>
+            <svg class="ov-sparkline" viewBox="0 0 220 48" preserveAspectRatio="none" role="img" aria-label="Score history sparkline">
+              <polyline points={sparkPoints} fill="none" stroke="var(--ok)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
+            </svg>
+          </div>
+        {/if}
+
         <div>
           <h3 class="ov-section-title">How Well Can We See What's Happening? (MELT)</h3>
           <div class="ov-melt-grid">
-            {#each ['M', 'E', 'L', 'T'] as k (k)}
-              {@const m = meltOverview[k]}
-              {@const pctVer = m.total ? Math.round((m.verified / m.total) * 100) : 0}
-              {@const pctCfg = m.total ? Math.round((m.configured / m.total) * 100) : 0}
+            {#each meltCards as c (c.k)}
               <div class="ov-card">
                 <div style="display:flex;justify-content:space-between;align-items:center;">
-                  <strong>{k} · {pillarName(k)}</strong>
-                  <span class="pill {pctVer >= 60 ? 'ok' : pctVer > 0 ? 'warn' : ''}">{m.verified} / {m.total} live</span>
+                  <strong>{c.k} · {pillarName(c.k)}</strong>
+                  <span class="pill {c.pctVer >= 60 ? 'ok' : c.pctVer > 0 ? 'warn' : ''}">{c.m.verified} / {c.m.total} live</span>
                 </div>
-                <div style="font-size:12px;color:var(--muted);margin-top:4px;">{meltQuestion(k)}</div>
+                <div style="font-size:12px;color:var(--muted);margin-top:4px;">{meltQuestion(c.k)}</div>
                 <div class="ov-bar">
-                  <div class="ov-bar-ver" style="width:{pctVer}%;"></div>
-                  <div class="ov-bar-cfg" style="width:{pctCfg}%;"></div>
+                  <div class="ov-bar-ver" style="width:{c.pctVer}%;"></div>
+                  <div class="ov-bar-cfg" style="width:{c.pctCfg}%;"></div>
                 </div>
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:11px;color:var(--muted);">
-                  <span>{m.verified} verified · {m.configured} configured</span>
-                  <button style="padding:2px 7px;font-size:11px;" onclick={() => { drawerTab = 'gaps'; filterPillar = k; }}>
+                  <span>{c.m.verified} verified · {c.m.configured} configured</span>
+                  <button style="padding:2px 7px;font-size:11px;" onclick={() => { drawerTab = 'gaps'; filterPillar = c.k; }}>
                     Inspect &rarr;
                   </button>
                 </div>
@@ -1212,10 +1363,10 @@
                   <div style="font-size:12px;color:var(--muted);margin-top:3px;">{plainWhy(g.rule_id)}</div>
                 </div>
                 <div style="display:flex;gap:6px;">
-                  <button class={g.status === 'implemented' ? 'active' : ''} disabled={busy === g.id} onclick={() => triggerVerify(g.id)}>
+                  <button class={g.status === 'implemented' ? 'active' : ''} disabled={busy === g.id || readOnly} onclick={() => triggerVerify(g.id)}>
                     {busy === g.id ? 'Checking...' : g.status === 'implemented' ? 'Verify Live' : 'Verify'}
                   </button>
-                  <button disabled={busy === 'fix:' + g.id} onclick={() => triggerFix(g.id)}>
+                  <button disabled={busy === 'fix:' + g.id || readOnly} onclick={() => triggerFix(g.id)}>
                     {busy === 'fix:' + g.id ? 'Running...' : 'Try Agent Fix'}
                   </button>
                 </div>
@@ -1366,13 +1517,12 @@
               {#if n.runtime_type === 'collector'}
                 <span class="pill ok">{n.obs?.evidence?.melt_component || 'collector'}</span>
               {:else}
-                {@const melt = nodeMelt(n)}
                 <span class="melt-chips">
                   {#each ['M', 'E', 'L', 'T'] as k (k)}
-                    {#if melt[k].state !== 'na'}
+                    {#if nodeMelts.get(n.id)[k].state !== 'na'}
                       <span
-                        class="melt-chip {melt[k].state}"
-                        title="{pillarName(k)}: {melt[k].state} — {melt[k].detail}"
+                        class="melt-chip {nodeMelts.get(n.id)[k].state}"
+                        title="{pillarName(k)}: {nodeMelts.get(n.id)[k].state} — {nodeMelts.get(n.id)[k].detail}"
                       >{k}</span>
                     {/if}
                   {/each}
@@ -1493,7 +1643,7 @@
                 onkeydown={(e) => { if (e.key === 'Enter') sendChat(); }}
                 disabled={busy === 'chat'}
               />
-              <button disabled={busy === 'chat' || !chatInput.trim()} onclick={sendChat}>
+              <button disabled={busy === 'chat' || !chatInput.trim() || readOnly} onclick={sendChat}>
                 {busy === 'chat' ? '...' : 'Send'}
               </button>
             </div>
@@ -1545,7 +1695,6 @@
                 </div>
               </div>
             {:else}
-              {@const sm = nodeMelt(selectedNode)}
               <div class="card">
                 <strong style="font-size:12px;">MELT Already In Place</strong>
                 <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
@@ -1553,10 +1702,10 @@
                     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;font-size:11px;">
                       <div>
                         <strong>{k} · {pillarName(k)}</strong>
-                        <div style="color:var(--muted);margin-top:1px;">{sm[k].detail}</div>
+                        <div style="color:var(--muted);margin-top:1px;">{nodeMelts.get(selectedNode.id)[k].detail}</div>
                       </div>
-                      <span class="pill {sm[k].state === 'verified' ? 'ok' : sm[k].state === 'configured' ? 'warn' : sm[k].state === 'missing' ? 'danger' : ''}">
-                        {sm[k].state}
+                      <span class="pill {nodeMelts.get(selectedNode.id)[k].state === 'verified' ? 'ok' : nodeMelts.get(selectedNode.id)[k].state === 'configured' ? 'warn' : nodeMelts.get(selectedNode.id)[k].state === 'missing' ? 'danger' : ''}">
+                        {nodeMelts.get(selectedNode.id)[k].state}
                       </span>
                     </div>
                   {/each}
@@ -1571,8 +1720,8 @@
                   <span class="pill {statusClass(g.status)}">{g.status}</span>
                 </div>
                 <div class="gap-actions" onclick={(e) => e.stopPropagation()}>
-                  <button disabled={busy === g.id} onclick={() => triggerVerify(g.id)}>Verify</button>
-                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved'} onclick={() => triggerFix(g.id)}>Try Agent Fix</button>
+                  <button disabled={busy === g.id || readOnly} onclick={() => triggerVerify(g.id)}>Verify</button>
+                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => triggerFix(g.id)}>Try Agent Fix</button>
                 </div>
               </div>
             {/each}
@@ -1590,8 +1739,8 @@
                   <span class="pill {statusClass(g.status)}">{g.status}</span>
                 </div>
                 <div class="gap-actions" onclick={(e) => e.stopPropagation()}>
-                  <button disabled={busy === g.id} onclick={() => triggerVerify(g.id)}>Verify</button>
-                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved'} onclick={() => triggerFix(g.id)}>Try Agent Fix</button>
+                  <button disabled={busy === g.id || readOnly} onclick={() => triggerVerify(g.id)}>Verify</button>
+                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => triggerFix(g.id)}>Try Agent Fix</button>
                 </div>
               </div>
             {/each}
@@ -1737,10 +1886,10 @@
                 {#if g.status === 'implemented'} · <span style="color:var(--warn);">Configured in code/IaC — click Verify</span>{/if}
               </div>
               <div class="gap-actions" onclick={(e) => e.stopPropagation()}>
-                <button class={g.status === 'implemented' ? 'active' : ''} disabled={busy === g.id} onclick={() => triggerVerify(g.id)}>
+                <button class={g.status === 'implemented' ? 'active' : ''} disabled={busy === g.id || readOnly} onclick={() => triggerVerify(g.id)}>
                   {busy === g.id ? 'Checking...' : g.status === 'implemented' ? 'Verify Live' : 'Verify'}
                 </button>
-                <button disabled={busy === 'fix:' + g.id || g.status === 'resolved'} onclick={() => triggerFix(g.id)}>
+                <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => triggerFix(g.id)}>
                   {busy === 'fix:' + g.id ? 'Running pi...' : 'Try Agent Fix'}
                 </button>
               </div>

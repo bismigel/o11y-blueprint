@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/bismigel/o11y-blueprint/internal/chat"
@@ -22,6 +25,7 @@ import (
 type Server struct {
 	Store        *store.Store
 	RepoPath     string
+	ReadOnly     bool
 	PiRunner     func(ctx context.Context, wtDir string, gap model.Gap) (string, error)
 	PRCreator    func(ctx context.Context, wtDir, branch string, gap model.Gap) (string, error)
 	ChatPiRunner func(ctx context.Context, dir, prompt string) (string, error)
@@ -29,7 +33,23 @@ type Server struct {
 }
 
 func New(st *store.Store, repoPath string) *Server {
-	return &Server{Store: st, RepoPath: repoPath}
+	ro := os.Getenv("O11Y_BLUEPRINT_READONLY")
+	return &Server{
+		Store:    st,
+		RepoPath: repoPath,
+		ReadOnly: ro == "1" || strings.EqualFold(ro, "true"),
+	}
+}
+
+// guardWrite blocks mutating endpoints when the server runs in read-only mode.
+func (s *Server) guardWrite(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.ReadOnly {
+			writeErr(w, http.StatusForbidden, "server is running in read-only mode")
+			return
+		}
+		next(w, r)
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -40,25 +60,26 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /api/blueprint", s.handleBlueprint)
 	mux.HandleFunc("GET /api/gaps", s.handleGaps)
-	mux.HandleFunc("POST /api/fix", s.handleFix)
-	mux.HandleFunc("POST /api/fix/stream", s.handleFixStream)
-	mux.HandleFunc("POST /api/verify", s.handleVerify)
+	mux.HandleFunc("GET /api/export/markdown", s.handleExportMarkdown)
+	mux.HandleFunc("POST /api/fix", s.guardWrite(s.handleFix))
+	mux.HandleFunc("POST /api/fix/stream", s.guardWrite(s.handleFixStream))
+	mux.HandleFunc("POST /api/verify", s.guardWrite(s.handleVerify))
 	mux.HandleFunc("GET /api/runtime/config", s.handleGetRuntimeConfig)
-	mux.HandleFunc("POST /api/runtime/sync", s.handleSyncRuntime)
+	mux.HandleFunc("POST /api/runtime/sync", s.guardWrite(s.handleSyncRuntime))
 	mux.HandleFunc("GET /api/projects", s.handleListProjects)
-	mux.HandleFunc("POST /api/projects", s.handleCreateProject)
-	mux.HandleFunc("POST /api/projects/switch", s.handleSwitchProject)
-	mux.HandleFunc("DELETE /api/projects", s.handleDeleteProject)
-	mux.HandleFunc("POST /api/projects/sources", s.handleAddSource)
-	mux.HandleFunc("DELETE /api/projects/sources", s.handleRemoveSource)
-	mux.HandleFunc("POST /api/projects/notes", s.handleUpdateNotes)
-	mux.HandleFunc("POST /api/projects/probe", s.handleProbeProject)
+	mux.HandleFunc("POST /api/projects", s.guardWrite(s.handleCreateProject))
+	mux.HandleFunc("POST /api/projects/switch", s.guardWrite(s.handleSwitchProject))
+	mux.HandleFunc("DELETE /api/projects", s.guardWrite(s.handleDeleteProject))
+	mux.HandleFunc("POST /api/projects/sources", s.guardWrite(s.handleAddSource))
+	mux.HandleFunc("DELETE /api/projects/sources", s.guardWrite(s.handleRemoveSource))
+	mux.HandleFunc("POST /api/projects/notes", s.guardWrite(s.handleUpdateNotes))
+	mux.HandleFunc("POST /api/projects/probe", s.guardWrite(s.handleProbeProject))
 	mux.HandleFunc("GET /api/chat", s.handleListChat)
-	mux.HandleFunc("DELETE /api/chat", s.handleClearChat)
-	mux.HandleFunc("POST /api/chat", s.handleSendChat)
-	mux.HandleFunc("POST /api/chat/stream", s.handleSendChatStream)
+	mux.HandleFunc("DELETE /api/chat", s.guardWrite(s.handleClearChat))
+	mux.HandleFunc("POST /api/chat", s.guardWrite(s.handleSendChat))
+	mux.HandleFunc("POST /api/chat/stream", s.guardWrite(s.handleSendChatStream))
 	mux.HandleFunc("GET /api/models", s.handleListModels)
-	mux.HandleFunc("POST /api/models", s.handleSetModel)
+	mux.HandleFunc("POST /api/models", s.guardWrite(s.handleSetModel))
 	return mux
 }
 
@@ -89,6 +110,7 @@ func (s *Server) handleBlueprint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"blueprint": bp,
 		"snapshots": snaps,
+		"readonly":  s.ReadOnly,
 		"project":   proj,
 		"projects":  projects,
 		"messages":  msgs,
@@ -104,6 +126,137 @@ func (s *Server) handleGaps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"gaps": gaps})
+}
+
+// meltPillar maps a gap rule to its MELT pillar (Metrics, Events, Logs, Traces).
+func meltPillar(ruleID string) string {
+	switch ruleID {
+	case "red_metrics", "infra_metrics", "latency_metrics", "reachability_metrics", "error_metrics":
+		return "M"
+	case "log_correlation":
+		return "L"
+	case "trace_propagation", "otel_wiring":
+		return "T"
+	default:
+		return "E"
+	}
+}
+
+func pillarLabel(p string) string {
+	switch p {
+	case "M":
+		return "Metrics"
+	case "E":
+		return "Events / Probes"
+	case "L":
+		return "Logs"
+	case "T":
+		return "Traces / OTel"
+	default:
+		return p
+	}
+}
+
+// handleExportMarkdown renders a plain-English Observability Overview as Markdown.
+func (s *Server) handleExportMarkdown(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	bp, err := s.Store.LoadBlueprint(ctx)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	bp.Score = scorer.Calculate(bp)
+	proj, _ := s.Store.ActiveProject(ctx)
+
+	type pillarCount struct {
+		total, verified, configured int
+	}
+	pillars := map[string]*pillarCount{"M": {}, "E": {}, "L": {}, "T": {}}
+	for _, g := range bp.Gaps {
+		p := pillars[meltPillar(g.RuleID)]
+		p.total++
+		if g.Status == "resolved" {
+			p.verified++
+		} else if g.Status == "implemented" {
+			p.configured++
+		}
+	}
+
+	prioRank := map[string]int{"P0": 0, "P1": 1, "P2": 2}
+	open := make([]model.Gap, 0, len(bp.Gaps))
+	for _, g := range bp.Gaps {
+		if g.Status != "resolved" {
+			open = append(open, g)
+		}
+	}
+	sort.SliceStable(open, func(i, j int) bool {
+		a, b := prioRank[open[i].Priority], prioRank[open[j].Priority]
+		if a != b {
+			return a < b
+		}
+		if open[i].QuickWin != open[j].QuickWin {
+			return open[i].QuickWin
+		}
+		return open[i].Title < open[j].Title
+	})
+	if len(open) > 10 {
+		open = open[:10]
+	}
+
+	var b strings.Builder
+	name := bp.Project
+	if proj != nil && proj.Name != "" {
+		name = proj.Name
+	}
+	fmt.Fprintf(&b, "# Observability Overview — %s\n\n", name)
+	sc := bp.Score
+	fmt.Fprintf(&b, "## Validated Score\n\n")
+	fmt.Fprintf(&b, "- Overall: **%d%%** (proven live by runtime verification)\n", sc.Overall)
+	fmt.Fprintf(&b, "- App layer: %d%% · Infra layer: %d%% · Network layer: %d%%\n", sc.App, sc.Infra, sc.Network)
+	fmt.Fprintf(&b, "- Checks: %d resolved live, %d configured awaiting proof, %d open gaps (%d need a human)\n\n",
+		sc.ResolvedChecks, sc.ImplementedChecks, sc.OpenGaps, sc.NeedsHumanGaps)
+
+	b.WriteString("## MELT Coverage\n\n")
+	b.WriteString("| Pillar | Question | Verified live | Configured | Total |\n")
+	b.WriteString("| --- | --- | --- | --- | --- |\n")
+	questions := map[string]string{
+		"M": "Can we measure speed, traffic & error rates?",
+		"E": "Do we catch crashes, bad deploys & cert expiry?",
+		"L": "Can we search structured logs when things break?",
+		"T": "Can we follow a user request end-to-end?",
+	}
+	for _, k := range []string{"M", "E", "L", "T"} {
+		p := pillars[k]
+		fmt.Fprintf(&b, "| %s · %s | %s | %d | %d | %d |\n", k, pillarLabel(k), questions[k], p.verified, p.configured, p.total)
+	}
+	b.WriteString("\n")
+
+	b.WriteString("## Key User Journeys\n\n")
+	if len(bp.Journeys) == 0 {
+		b.WriteString("No user journeys mapped yet.\n\n")
+	} else {
+		for _, j := range bp.Journeys {
+			fmt.Fprintf(&b, "- **%s**: %s\n", j.Name, strings.Join(j.Steps, " → "))
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString("## Top Open Gaps\n\n")
+	if len(open) == 0 {
+		b.WriteString("No open gaps — all checks resolved.\n")
+	} else {
+		for i, g := range open {
+			prio := g.Priority
+			if prio == "" {
+				prio = "P2"
+			}
+			fmt.Fprintf(&b, "%d. **[%s/%s]** %s (on `%s`, status: %s)\n", i+1, prio, g.Layer, g.Title, g.TargetID, g.Status)
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
 }
 
 func (s *Server) handleFix(w http.ResponseWriter, r *http.Request) {

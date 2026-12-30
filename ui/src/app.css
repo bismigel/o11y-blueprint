@@ -577,3 +577,14 @@ textarea {
   flex-direction: column;
   gap: 8px;
 }
+
+.ov-spark-card {
+  margin-top: 4px;
+}
+
+.ov-sparkline {
+  display: block;
+  width: 100%;
+  height: 48px;
+  margin-top: 6px;
+}
