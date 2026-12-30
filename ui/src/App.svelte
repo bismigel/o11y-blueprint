@@ -8,6 +8,10 @@
   let showProjectModal = $state(false);
   let showWizardModal = $state(false);
   let showIntegrationsModal = $state(false);
+  let showGenerateModal = $state(false);
+  let genTarget = $state('prom'); // prom | grafana | datadog
+  let genArtifact = $state(null);
+  let genLoading = $state(false);
   let wizardStep = $state(1);
   let wizName = $state('');
   let wizStack = $state('VictoriaMetrics + Grafana');
@@ -304,6 +308,49 @@
   function openIntegrations() {
     loadIntegrations();
     showIntegrationsModal = true;
+  }
+
+  async function loadGeneratedArtifact(target = genTarget) {
+    genTarget = target;
+    genLoading = true;
+    genArtifact = null;
+    try {
+      if (isOfflineHydrated()) {
+        genArtifact = {
+          target,
+          filename: `o11y-${blueprint?.project || 'service'}.${target === 'prom' ? 'yaml' : 'json'}`,
+          format: target === 'prom' ? 'yaml' : 'json',
+          summary: 'Run `o11y-blueprint generate --target ' + target + '` locally with the CLI to export full files.',
+          content: `# Offline demo mode — run locally:\no11y-blueprint generate --target ${target} --out ./o11y-generated\n`,
+        };
+        return;
+      }
+      const res = await fetch('/api/generate?target=' + encodeURIComponent(target));
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      genArtifact = d;
+    } catch (e) {
+      notify('Generate failed: ' + e.message);
+    } finally {
+      genLoading = false;
+    }
+  }
+
+  function openGenerateModal() {
+    showGenerateModal = true;
+    loadGeneratedArtifact(genTarget);
+  }
+
+  function downloadGeneratedArtifact() {
+    if (!genArtifact?.content) return;
+    const blob = new Blob([genArtifact.content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = genArtifact.filename || 'o11y-generated.txt';
+    a.click();
+    URL.revokeObjectURL(url);
+    notify(`Downloaded ${a.download}`);
   }
 
   function toggleWizMCP(name) {
@@ -1811,6 +1858,10 @@
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5v3M10 2.5v3M4 5.5h8v2a4 4 0 0 1-8 0v-2ZM8 11.5V14" /></svg>
         {#if !navCollapsed}<span class="nav-label">Integrations</span>{/if}
       </button>
+      <button class="nav-item" onclick={openGenerateModal} title="Generate Alerts & Dashboards">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12.5h11M4 10V7M8 10V4M12 10V5.5" /></svg>
+        {#if !navCollapsed}<span class="nav-label">Alerts &amp; Dashboards</span>{/if}
+      </button>
     </div>
 
     <div class="sidenav-bottom">
@@ -3234,6 +3285,52 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
         </div>
       {:else}
         <div class="card" style="color:var(--muted);font-size:12px;">Loading environment &amp; integration status...</div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+{#if showGenerateModal}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div class="modal-backdrop" onclick={() => (showGenerateModal = false)}>
+    <div class="modal modal-wide" onclick={(e) => e.stopPropagation()}>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div>
+          <strong style="font-size:15px;">Generate Alerts &amp; Dashboards (OTel-First)</strong>
+          <div style="font-size:11px;color:var(--muted);">Derived directly from your discovered services, user journeys, workloads, and ingress endpoints.</div>
+        </div>
+        <button onclick={() => (showGenerateModal = false)}>Close</button>
+      </div>
+
+      <div class="wizard-steps">
+        <button class={genTarget === 'prom' ? 'wizard-step active' : 'wizard-step'} onclick={() => loadGeneratedArtifact('prom')}>
+          Prometheus / VictoriaMetrics Alerts
+        </button>
+        <button class={genTarget === 'grafana' ? 'wizard-step active' : 'wizard-step'} onclick={() => loadGeneratedArtifact('grafana')}>
+          Grafana Dashboard JSON
+        </button>
+        <button class={genTarget === 'datadog' ? 'wizard-step active' : 'wizard-step'} onclick={() => loadGeneratedArtifact('datadog')}>
+          Datadog Monitors &amp; Dashboard
+        </button>
+      </div>
+
+      {#if genLoading}
+        <div class="card" style="font-size:12px;color:var(--muted);">Generating {genTarget} bundle...</div>
+      {:else if genArtifact}
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:12px;font-family:var(--mono);">{genArtifact.filename}</strong>
+              <div style="font-size:11px;color:var(--muted);margin-top:2px;">{genArtifact.summary}</div>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button onclick={() => copyText(genArtifact.content, genArtifact.filename)}>Copy</button>
+              <button class="active" onclick={downloadGeneratedArtifact}>Download {genArtifact.format.toUpperCase()}</button>
+            </div>
+          </div>
+          <pre class="code" style="margin-top:10px;max-height:420px;overflow:auto;">{genArtifact.content}</pre>
+        </div>
       {/if}
     </div>
   </div>

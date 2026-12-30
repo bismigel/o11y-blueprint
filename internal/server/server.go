@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bismigel/o11y-blueprint/internal/chat"
+	"github.com/bismigel/o11y-blueprint/internal/generate"
 	"github.com/bismigel/o11y-blueprint/internal/integrations"
 	"github.com/bismigel/o11y-blueprint/internal/model"
 	"github.com/bismigel/o11y-blueprint/internal/probes"
@@ -66,6 +67,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/gaps", s.handleGaps)
 	mux.HandleFunc("GET /api/gaps/diff", s.handleGapDiff)
 	mux.HandleFunc("GET /api/export/markdown", s.handleExportMarkdown)
+	mux.HandleFunc("GET /api/generate", s.handleGenerate)
 	mux.HandleFunc("POST /api/fix", s.guardWrite(s.handleFix))
 	mux.HandleFunc("POST /api/fix/stream", s.guardWrite(s.handleFixStream))
 	mux.HandleFunc("POST /api/gaps/open-pr", s.guardWrite(s.handleOpenPR))
@@ -268,6 +270,25 @@ func (s *Server) handleExportMarkdown(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(b.String()))
+}
+
+func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
+	target := strings.TrimSpace(r.URL.Query().Get("target"))
+	if target == "" {
+		target = "prom"
+	}
+	bp, err := s.Store.LoadBlueprint(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	bp.Score = scorer.Calculate(bp)
+	art, err := generate.Generate(bp, target)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, art)
 }
 
 func (s *Server) activeRepoPath(ctx context.Context) string {
