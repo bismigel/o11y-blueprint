@@ -185,15 +185,21 @@ func cmdFix(args []string) error {
 
 func cmdVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	var all bool
+	var all, failOnRegression bool
+	var minScore int
 	var prom multiFlag
-	var k8sDump, promURL, target, method, dbPath string
+	var k8sDump, promURL, logsURL, tracesURL, target, method, webhookURL, dbPath string
 	fs.BoolVar(&all, "all", false, "Verify all tracked gaps")
 	fs.Var(&prom, "prom-targets", "Prometheus targets JSON snapshot (repeatable)")
 	fs.StringVar(&k8sDump, "k8s-dump", "", "Kubernetes List JSON snapshot")
-	fs.StringVar(&promURL, "prom-url", "", "Read-only Prometheus base URL")
+	fs.StringVar(&promURL, "prom-url", "", "Read-only Prometheus/VictoriaMetrics base URL")
+	fs.StringVar(&logsURL, "logs-url", "", "Read-only VictoriaLogs base URL")
+	fs.StringVar(&tracesURL, "traces-url", "", "Read-only VictoriaTraces/Jaeger base URL")
 	fs.StringVar(&target, "target", "", "Explicit read-only HTTP/TLS target URL")
 	fs.StringVar(&method, "method", "auto", "Validation method: auto | http-probe | tls-check")
+	fs.BoolVar(&failOnRegression, "fail-on-regression", false, "Exit non-zero if any previously resolved check regresses")
+	fs.IntVar(&minScore, "min-score", 0, "Exit non-zero if Overall validated score is below this threshold (0-100)")
+	fs.StringVar(&webhookURL, "webhook", "", "Optional Slack/Discord/JSON webhook URL to notify on regressions")
 	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
 
 	gapID, rest := extractPositional(args)
@@ -225,7 +231,8 @@ func cmdVerify(args []string) error {
 
 	res, err := verify.Run(ctx, verify.Options{
 		Store: st, GapID: gapID, All: all, K8sDump: k8sDump,
-		PromTargets: prom, PromURL: promURL, LiveTarget: target, Method: method,
+		PromTargets: prom, PromURL: promURL, LogsURL: logsURL, TracesURL: tracesURL,
+		LiveTarget: target, Method: method,
 	})
 	if err != nil {
 		return err
@@ -235,9 +242,24 @@ func cmdVerify(args []string) error {
 	sc := scorer.Calculate(bp)
 	_ = st.SaveSnapshot(ctx, sc)
 
-	fmt.Printf("Verified %d check(s): %d resolved, %d failed\n", res.Checked, len(res.Resolved), len(res.Failed))
+	fmt.Printf("Verified %d check(s): %d resolved, %d failed, %d regressed\n",
+		res.Checked, len(res.Resolved), len(res.Failed), len(res.Regressed))
 	fmt.Printf("Validated Score: Overall %d%% | App %d%% | Infra %d%% | Network %d%%\n",
 		sc.Overall, sc.App, sc.Infra, sc.Network)
+
+	if webhookURL != "" && len(res.Regressed) > 0 {
+		if werr := verify.SendWebhook(ctx, webhookURL, bp.Project, sc, res); werr != nil {
+			fmt.Fprintf(os.Stderr, "warning: webhook notification failed: %v\n", werr)
+		} else {
+			fmt.Printf("Sent regression alert webhook (%d regressed)\n", len(res.Regressed))
+		}
+	}
+	if failOnRegression && len(res.Regressed) > 0 {
+		return fmt.Errorf("drift detected: %d regressed check(s): %s", len(res.Regressed), strings.Join(res.Regressed, ", "))
+	}
+	if minScore > 0 && sc.Overall < minScore {
+		return fmt.Errorf("validated score %d%% is below --min-score %d%%", sc.Overall, minScore)
+	}
 	return nil
 }
 
@@ -277,8 +299,10 @@ func cmdScore(args []string) error {
 func cmdExport(args []string) error {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	var htmlPath, mdPath, dbPath string
+	var bundles multiFlag
 	fs.StringVar(&htmlPath, "html", "", "Output path for self-contained offline HTML")
 	fs.StringVar(&mdPath, "md", "", "Output path for plain-English Markdown overview ('-' prints to stdout)")
+	fs.Var(&bundles, "bundle", "Additional project DB to bundle into offline HTML as name=dbpath (repeatable)")
 	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -304,8 +328,36 @@ func cmdExport(args []string) error {
 		snapshots = []model.Snapshot{}
 	}
 
+	extraProjects := map[string]offlineProjectBundle{}
+	for _, spec := range bundles {
+		parts := strings.SplitN(spec, "=", 2)
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return fmt.Errorf("invalid --bundle %q (expected name=dbpath)", spec)
+		}
+		bName := strings.TrimSpace(parts[0])
+		bSt, bErr := store.Open(strings.TrimSpace(parts[1]))
+		if bErr != nil {
+			return fmt.Errorf("open bundle %s: %w", bName, bErr)
+		}
+		bBP, bErr := bSt.LoadBlueprint(ctx)
+		if bErr == nil && bBP != nil {
+			bBP.Score = scorer.Calculate(bBP)
+			bSnaps, _ := bSt.Snapshots(ctx, 20)
+			if bSnaps == nil {
+				bSnaps = []model.Snapshot{}
+			}
+			extraProjects[bName] = offlineProjectBundle{
+				ID:        bName,
+				Name:      bName,
+				Blueprint: bBP,
+				Snapshots: bSnaps,
+			}
+		}
+		_ = bSt.Close()
+	}
+
 	if htmlPath != "" {
-		if err := exportHTML(htmlPath, bp, snapshots); err != nil {
+		if err := exportHTML(htmlPath, bp, snapshots, extraProjects); err != nil {
 			return err
 		}
 		fmt.Printf("Wrote offline HTML export to %s\n", htmlPath)
@@ -324,14 +376,36 @@ func cmdExport(args []string) error {
 	return nil
 }
 
-// exportHTML injects the blueprint as window.__BLUEPRINT_DATA__ into the embedded
-// single-file UI so the result works fully offline, in read-only mode.
-func exportHTML(path string, bp *model.Blueprint, snapshots []model.Snapshot) error {
-	data, err := json.Marshal(map[string]any{
+type offlineProjectBundle struct {
+	ID        string           `json:"id"`
+	Name      string           `json:"name"`
+	Blueprint *model.Blueprint `json:"blueprint"`
+	Snapshots []model.Snapshot `json:"snapshots"`
+}
+
+// exportHTML injects the blueprint (and any bundled extra projects) as window.__BLUEPRINT_DATA__
+// into the embedded single-file UI so the result works fully offline, in read-only mode.
+func exportHTML(path string, bp *model.Blueprint, snapshots []model.Snapshot, extra map[string]offlineProjectBundle) error {
+	payload := map[string]any{
 		"blueprint": bp,
 		"readonly":  true,
 		"snapshots": snapshots,
-	})
+	}
+	if len(extra) > 0 {
+		all := map[string]offlineProjectBundle{
+			bp.Project: {
+				ID:        bp.Project,
+				Name:      bp.Project,
+				Blueprint: bp,
+				Snapshots: snapshots,
+			},
+		}
+		for k, v := range extra {
+			all[k] = v
+		}
+		payload["projects_data"] = all
+	}
+	data, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 package verify
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -33,10 +34,11 @@ type Options struct {
 }
 
 type Result struct {
-	Checked  int             `json:"checked"`
-	Resolved []string        `json:"resolved,omitempty"`
-	Failed   []string        `json:"failed,omitempty"`
-	Receipts []model.Receipt `json:"receipts,omitempty"`
+	Checked   int             `json:"checked"`
+	Resolved  []string        `json:"resolved,omitempty"`
+	Failed    []string        `json:"failed,omitempty"`
+	Regressed []string        `json:"regressed,omitempty"`
+	Receipts  []model.Receipt `json:"receipts,omitempty"`
 }
 
 // Run executes strictly read-only runtime validators against fresh snapshots or
@@ -98,6 +100,9 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 			res.Resolved = append(res.Resolved, g.ID)
 		} else if receipt.Status == "fail" {
 			res.Failed = append(res.Failed, g.ID)
+			if updated.Status == model.StatusRegression {
+				res.Regressed = append(res.Regressed, g.ID)
+			}
 		}
 	}
 
@@ -793,6 +798,42 @@ func checkTracesLive(ctx context.Context, tracesURL, gapID, projectName string, 
 		GapID: gapID, Method: "victoriatraces-live", CheckedAt: now, Target: n.Service,
 		Status: "fail", EvidenceOutput: fmt.Sprintf("VictoriaTraces has no recent trace spans for service %q", n.Service),
 	}
+}
+
+// SendWebhook posts a Slack/Discord/generic JSON drift alert when regressions are detected.
+func SendWebhook(ctx context.Context, webhookURL, project string, score model.ScoreSummary, res *Result) error {
+	if strings.TrimSpace(webhookURL) == "" || res == nil {
+		return nil
+	}
+	msg := fmt.Sprintf(
+		"[o11y-blueprint] %s: %d regression(s) detected (Score: %d%% — App %d%%, Infra %d%%, Net %d%%)\nRegressed: %s",
+		project, len(res.Regressed), score.Overall, score.App, score.Infra, score.Network, strings.Join(res.Regressed, ", "),
+	)
+	payload, _ := json.Marshal(map[string]any{
+		"text":      msg, // Slack / generic
+		"content":   msg, // Discord
+		"project":   project,
+		"score":     score,
+		"regressed": res.Regressed,
+		"failed":    res.Failed,
+		"resolved":  res.Resolved,
+	})
+	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(tctx, http.MethodPost, webhookURL, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func checkLogsLive(ctx context.Context, gapID, logsURL, projectName string, n model.Node, now string) model.Receipt {
