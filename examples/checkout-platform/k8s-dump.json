@@ -3,6 +3,89 @@
   "kind": "List",
   "items": [
     {
+      "apiVersion": "v1",
+      "kind": "Node",
+      "metadata": {"name": "worker-01", "labels": {"kubernetes.io/hostname": "worker-01", "node-role.kubernetes.io/worker": "true"}},
+      "status": {"addresses": [{"type": "InternalIP", "address": "10.0.10.11"}]}
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Node",
+      "metadata": {"name": "worker-02", "labels": {"kubernetes.io/hostname": "worker-02", "node-role.kubernetes.io/worker": "true"}},
+      "status": {"addresses": [{"type": "InternalIP", "address": "10.0.10.12"}]}
+    },
+    {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "metadata": {"name": "checkout-api", "namespace": "checkout", "labels": {"app": "checkout-api"}},
+      "spec": {
+        "replicas": 2,
+        "selector": {"matchLabels": {"app": "checkout-api"}},
+        "template": {
+          "metadata": {"labels": {"app": "checkout-api"}, "annotations": {"prometheus.io/scrape": "true", "prometheus.io/port": "3000"}},
+          "spec": {
+            "containers": [{
+              "name": "checkout-api",
+              "image": "checkout-platform/checkout-api:v1.4.2",
+              "ports": [{"containerPort": 3000}],
+              "env": [
+                {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": "http://otel-collector.observability.svc:4318"},
+                {"name": "OTEL_SERVICE_NAME", "value": "checkout-api"},
+                {"name": "OTEL_TRACES_SAMPLER", "value": "parentbased_traceidratio"},
+                {"name": "OTEL_TRACES_SAMPLER_ARG", "value": "0.2"}
+              ],
+              "readinessProbe": {"httpGet": {"path": "/healthz", "port": 3000}},
+              "resources": {"limits": {"cpu": "500m", "memory": "512Mi"}}
+            }]
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "metadata": {"name": "payments-api", "namespace": "checkout", "labels": {"app": "payments-api"}},
+      "spec": {
+        "replicas": 2,
+        "selector": {"matchLabels": {"app": "payments-api"}},
+        "template": {
+          "metadata": {"labels": {"app": "payments-api"}},
+          "spec": {
+            "containers": [{
+              "name": "payments-api",
+              "image": "checkout-platform/payments-api:v1.2.0",
+              "ports": [{"containerPort": 3001}],
+              "env": [
+                {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": "http://otel-collector.observability.svc:4318"}
+              ],
+              "readinessProbe": {"httpGet": {"path": "/healthz", "port": 3001}}
+            }]
+          }
+        }
+      }
+    },
+    {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "metadata": {"name": "web-app", "namespace": "checkout", "labels": {"app": "web-app"}},
+      "spec": {
+        "replicas": 2,
+        "selector": {"matchLabels": {"app": "web-app"}},
+        "template": {
+          "metadata": {"labels": {"app": "web-app"}, "annotations": {"prometheus.io/scrape": "true"}},
+          "spec": {
+            "containers": [{
+              "name": "web-app",
+              "image": "checkout-platform/web-app:v2.1.0",
+              "ports": [{"containerPort": 3000}],
+              "readinessProbe": {"httpGet": {"path": "/healthz", "port": 3000}},
+              "resources": {"limits": {"cpu": "300m", "memory": "256Mi"}}
+            }]
+          }
+        }
+      }
+    },
+    {
       "apiVersion": "apps/v1",
       "kind": "Deployment",
       "metadata": {"name": "receipt-exporter", "namespace": "checkout", "labels": {"app": "receipt-exporter"}},
@@ -19,6 +102,62 @@
       "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "redis-queue"}}, "template": {"metadata": {"labels": {"app": "redis-queue"}}, "spec": {"containers": [{"name": "redis-queue", "image": "redis:7"}]}}}
     },
     {
+      "apiVersion": "apps/v1",
+      "kind": "Deployment",
+      "metadata": {"name": "otel-collector", "namespace": "observability", "labels": {"app": "otel-collector"}},
+      "spec": {
+        "replicas": 1,
+        "selector": {"matchLabels": {"app": "otel-collector"}},
+        "template": {"metadata": {"labels": {"app": "otel-collector"}}, "spec": {"containers": [{"name": "otel-collector", "image": "otel/opentelemetry-collector-contrib:0.115.0", "ports": [{"containerPort": 4318}, {"containerPort": 4317}]}]}}
+      }
+    },
+    {
+      "apiVersion": "apps/v1",
+      "kind": "StatefulSet",
+      "metadata": {"name": "victoriametrics", "namespace": "monitoring", "labels": {"app": "victoriametrics"}},
+      "spec": {
+        "replicas": 1,
+        "selector": {"matchLabels": {"app": "victoriametrics"}},
+        "template": {"metadata": {"labels": {"app": "victoriametrics"}}, "spec": {"containers": [{"name": "victoriametrics", "image": "victoriametrics/victoria-metrics:v1.106.0", "ports": [{"containerPort": 8428}]}]}}
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {"name": "checkout-api-7f9b4-x2k", "namespace": "checkout", "labels": {"app": "checkout-api"}},
+      "spec": {"nodeName": "worker-01", "containers": [{"name": "checkout-api", "image": "checkout-platform/checkout-api:v1.4.2"}]}
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {"name": "payments-api-6c2d1-m9p", "namespace": "checkout", "labels": {"app": "payments-api"}},
+      "spec": {"nodeName": "worker-01", "containers": [{"name": "payments-api", "image": "checkout-platform/payments-api:v1.2.0"}]}
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {"name": "pg-main-0", "namespace": "checkout", "labels": {"app": "pg-main"}},
+      "spec": {"nodeName": "worker-01", "containers": [{"name": "postgres", "image": "postgres:16"}]}
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {"name": "web-app-5a8e2-q4n", "namespace": "checkout", "labels": {"app": "web-app"}},
+      "spec": {"nodeName": "worker-02", "containers": [{"name": "web-app", "image": "checkout-platform/web-app:v2.1.0"}]}
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {"name": "notification-worker-4b7c-z1r", "namespace": "checkout", "labels": {"app": "notification-worker"}},
+      "spec": {"nodeName": "worker-02", "containers": [{"name": "notification-worker", "image": "checkout-platform/notification-worker:v1.0.4"}]}
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {"name": "redis-queue-0", "namespace": "checkout", "labels": {"app": "redis-queue"}},
+      "spec": {"nodeName": "worker-02", "containers": [{"name": "redis", "image": "redis:7"}]}
+    },
+    {
       "apiVersion": "v1",
       "kind": "Service",
       "metadata": {"name": "redis-queue", "namespace": "checkout", "labels": {"app": "redis-queue"}},
@@ -28,7 +167,7 @@
       "apiVersion": "networking.k8s.io/v1",
       "kind": "Ingress",
       "metadata": {"name": "checkout-gateway", "namespace": "checkout"},
-      "spec": {"rules": [{"host": "checkout.example.com", "http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web-app", "port": {"number": 3000}}}}]}}]}
+      "spec": {"tls": [{"hosts": ["checkout.example.com"], "secretName": "checkout-tls"}], "rules": [{"host": "checkout.example.com", "http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web-app", "port": {"number": 3000}}}}]}}]}
     }
   ]
 }

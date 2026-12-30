@@ -148,6 +148,7 @@
       const d = window.__BLUEPRINT_DATA__;
       blueprint = d.blueprint || null;
       snapshots = d.snapshots || [];
+      liveTelemetry = d.telemetry || null;
       readOnly = true;
       if (d.projects_data && Object.keys(d.projects_data).length > 0) {
         projects = Object.values(d.projects_data).map((p) => ({ id: p.id, name: p.name }));
@@ -373,6 +374,12 @@
     genArtifact = null;
     try {
       if (isOfflineHydrated()) {
+        const d = window.__BLUEPRINT_DATA__;
+        const activeEntry = project?.id && d?.projects_data?.[project.id] ? d.projects_data[project.id] : d;
+        if (activeEntry?.generated?.[target]) {
+          genArtifact = activeEntry.generated[target];
+          return;
+        }
         genArtifact = {
           target,
           filename: `o11y-${blueprint?.project || 'service'}.${target === 'prom' ? 'yaml' : 'json'}`,
@@ -1621,6 +1628,7 @@
       project = { id: entry.id, name: entry.name };
       blueprint = entry.blueprint || null;
       snapshots = entry.snapshots || [];
+      liveTelemetry = entry.telemetry || null;
       selectedNodeId = null;
       selectedEdgeId = null;
       selectedGapId = null;
