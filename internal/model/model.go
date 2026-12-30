@@ -183,16 +183,26 @@ type Project struct {
 }
 
 type ChatAction struct {
-	Type      string   `json:"type"` // add_source | remove_source | update_notes | upsert_journey | delete_journey | set_placement | trigger_probe | trigger_verify | trigger_fix
-	Role      string   `json:"role,omitempty"`
-	Path      string   `json:"path,omitempty"`
-	Notes     string   `json:"notes,omitempty"`
-	Journey   *Journey `json:"journey,omitempty"`
-	JourneyID string   `json:"journey_id,omitempty"`
-	NodeID    string   `json:"node_id,omitempty"`
-	Host      string   `json:"host,omitempty"`
-	GapID     string   `json:"gap_id,omitempty"`
-	DeepPi    bool     `json:"deep_pi,omitempty"`
+	Type           string          `json:"type"` // add_source | remove_source | update_notes | append_notes | set_target_stack | set_runtime_config | upsert_journey | delete_journey | upsert_node | delete_node | upsert_edge | delete_edge | set_placement | upsert_gap | set_needs_human | trigger_probe | trigger_verify | trigger_fix
+	Role           string          `json:"role,omitempty"`
+	Path           string          `json:"path,omitempty"`
+	Notes          string          `json:"notes,omitempty"`
+	TargetStack    string          `json:"target_stack,omitempty"`
+	K8sNamespace   string          `json:"k8s_namespace,omitempty"`
+	PromURL        string          `json:"prom_url,omitempty"`
+	LogsURL        string          `json:"logs_url,omitempty"`
+	TracesURL      string          `json:"traces_url,omitempty"`
+	Journey        *Journey        `json:"journey,omitempty"`
+	JourneyID      string          `json:"journey_id,omitempty"`
+	Node           *Node           `json:"node,omitempty"`
+	NodeID         string          `json:"node_id,omitempty"`
+	Edge           *Edge           `json:"edge,omitempty"`
+	EdgeID         string          `json:"edge_id,omitempty"`
+	Gap            *Gap            `json:"gap,omitempty"`
+	Recommendation *Recommendation `json:"recommendation,omitempty"`
+	Host           string          `json:"host,omitempty"`
+	GapID          string          `json:"gap_id,omitempty"`
+	DeepPi         bool            `json:"deep_pi,omitempty"`
 }
 
 type ChatMessage struct {

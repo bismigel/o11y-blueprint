@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bismigel/o11y-blueprint/internal/graph"
+	"github.com/bismigel/o11y-blueprint/internal/integrations"
 	"github.com/bismigel/o11y-blueprint/internal/model"
 	"github.com/bismigel/o11y-blueprint/internal/probes"
 	"github.com/bismigel/o11y-blueprint/internal/remediate"
@@ -156,7 +159,17 @@ func Send(ctx context.Context, opts Options) (*Result, error) {
 	for _, act := range parsed.Actions {
 		switch act.Type {
 		case "add_source":
-			if _, err := opts.Store.AddSource(ctx, proj.ID, act.Role, act.Path); err == nil {
+			srcPath := strings.TrimSpace(act.Path)
+			if integrations.IsGitURL(srcPath) {
+				cloneRoot := filepath.Join(os.TempDir(), "o11y-blueprint-repos", proj.ID)
+				if cloned, cerr := integrations.CloneRepo(ctx, srcPath, cloneRoot); cerr == nil {
+					srcPath = cloned
+				} else {
+					actionNotes = append(actionNotes, "add_source clone failed: "+cerr.Error())
+					continue
+				}
+			}
+			if _, err := opts.Store.AddSource(ctx, proj.ID, act.Role, srcPath); err == nil {
 				applied = append(applied, act)
 			} else {
 				actionNotes = append(actionNotes, "add_source failed: "+err.Error())
@@ -167,6 +180,49 @@ func Send(ctx context.Context, opts Options) (*Result, error) {
 			}
 		case "update_notes":
 			if err := opts.Store.UpdateProjectNotes(ctx, proj.ID, act.Notes); err == nil {
+				applied = append(applied, act)
+			}
+		case "append_notes":
+			if strings.TrimSpace(act.Notes) != "" {
+				cur := proj.ContextNotes
+				if pNow, err := opts.Store.GetProject(ctx, proj.ID); err == nil && pNow != nil {
+					cur = pNow.ContextNotes
+				}
+				joined := strings.TrimSpace(cur)
+				if joined != "" {
+					joined += "\n" + strings.TrimSpace(act.Notes)
+				} else {
+					joined = strings.TrimSpace(act.Notes)
+				}
+				if err := opts.Store.UpdateProjectNotes(ctx, proj.ID, joined); err == nil {
+					applied = append(applied, act)
+				}
+			}
+		case "set_target_stack":
+			if strings.TrimSpace(act.TargetStack) != "" {
+				if err := opts.Store.SetMeta(ctx, "target_stack", strings.TrimSpace(act.TargetStack)); err == nil {
+					applied = append(applied, act)
+				}
+			}
+		case "set_runtime_config":
+			changed := false
+			if act.K8sNamespace != "" {
+				_ = opts.Store.SetMeta(ctx, "runtime_namespace", strings.TrimSpace(act.K8sNamespace))
+				changed = true
+			}
+			if act.PromURL != "" {
+				_ = opts.Store.SetMeta(ctx, "runtime_prom_url", strings.TrimSpace(act.PromURL))
+				changed = true
+			}
+			if act.LogsURL != "" {
+				_ = opts.Store.SetMeta(ctx, "runtime_logs_url", strings.TrimSpace(act.LogsURL))
+				changed = true
+			}
+			if act.TracesURL != "" {
+				_ = opts.Store.SetMeta(ctx, "runtime_traces_url", strings.TrimSpace(act.TracesURL))
+				changed = true
+			}
+			if changed {
 				applied = append(applied, act)
 			}
 		case "upsert_journey":
@@ -181,9 +237,51 @@ func Send(ctx context.Context, opts Options) (*Result, error) {
 					applied = append(applied, act)
 				}
 			}
+		case "upsert_node":
+			if act.Node != nil {
+				if err := opts.Store.UpsertNode(ctx, *act.Node); err == nil {
+					applied = append(applied, act)
+				} else {
+					actionNotes = append(actionNotes, "upsert_node failed: "+err.Error())
+				}
+			}
+		case "delete_node":
+			if act.NodeID != "" {
+				if err := opts.Store.DeleteNode(ctx, act.NodeID); err == nil {
+					applied = append(applied, act)
+				}
+			}
+		case "upsert_edge":
+			if act.Edge != nil {
+				if err := opts.Store.UpsertEdge(ctx, *act.Edge); err == nil {
+					applied = append(applied, act)
+				} else {
+					actionNotes = append(actionNotes, "upsert_edge failed: "+err.Error())
+				}
+			}
+		case "delete_edge":
+			if act.EdgeID != "" {
+				if err := opts.Store.DeleteEdge(ctx, act.EdgeID); err == nil {
+					applied = append(applied, act)
+				}
+			}
 		case "set_placement":
 			if act.NodeID != "" && act.Host != "" {
 				if err := opts.Store.SetNodePlacement(ctx, act.NodeID, act.Host); err == nil {
+					applied = append(applied, act)
+				}
+			}
+		case "upsert_gap":
+			if act.Gap != nil {
+				if err := opts.Store.UpsertGap(ctx, *act.Gap); err == nil {
+					applied = append(applied, act)
+				} else {
+					actionNotes = append(actionNotes, "upsert_gap failed: "+err.Error())
+				}
+			}
+		case "set_needs_human":
+			if act.GapID != "" && act.Recommendation != nil {
+				if _, err := opts.Store.SetNeedsHuman(ctx, act.GapID, *act.Recommendation); err == nil {
 					applied = append(applied, act)
 				}
 			}
@@ -195,6 +293,9 @@ func Send(ctx context.Context, opts Options) (*Result, error) {
 			}
 		case "trigger_verify":
 			k8sDump, _ := opts.Store.GetMeta(ctx, "k8s_dump")
+			promURL, _ := opts.Store.GetMeta(ctx, "runtime_prom_url")
+			logsURL, _ := opts.Store.GetMeta(ctx, "runtime_logs_url")
+			tracesURL, _ := opts.Store.GetMeta(ctx, "runtime_traces_url")
 			var promTargets []string
 			if raw, _ := opts.Store.GetMeta(ctx, "prom_targets"); raw != "" {
 				_ = json.Unmarshal([]byte(raw), &promTargets)
@@ -202,6 +303,7 @@ func Send(ctx context.Context, opts Options) (*Result, error) {
 			if _, err := verify.Run(ctx, verify.Options{
 				Store: opts.Store, GapID: act.GapID, All: act.GapID == "",
 				K8sDump: k8sDump, PromTargets: promTargets,
+				PromURL: promURL, LogsURL: logsURL, TracesURL: tracesURL,
 			}); err == nil {
 				applied = append(applied, act)
 			}
@@ -214,6 +316,9 @@ func Send(ctx context.Context, opts Options) (*Result, error) {
 				}
 			}
 		}
+	}
+	if len(applied) > 0 {
+		_ = opts.Store.SaveProjectState(ctx, proj.ID)
 	}
 
 	reply := parsed.Reply
@@ -241,10 +346,23 @@ func Send(ctx context.Context, opts Options) (*Result, error) {
 
 func defaultPiChat(ctx context.Context, piBinary, modelSpec, dir, prompt string, onLog func(string)) (string, error) {
 	if piBinary == "" {
-		piBinary = "pi"
+		piBinary = integrations.DetectPreferredAgent()
+		if piBinary == "" {
+			return "", fmt.Errorf("no local coding agent found on PATH (tried: pi, claude, codex, opencode)")
+		}
 	}
-	args := append([]string{"--tools", "read,grep,find,ls", "--no-session"}, ModelArgs(modelSpec)...)
-	args = append(args, "-p", prompt)
+	var args []string
+	switch filepath.Base(piBinary) {
+	case "claude":
+		args = []string{"-p", prompt}
+	case "codex":
+		args = []string{"exec", prompt}
+	case "opencode":
+		args = []string{"run", prompt}
+	default:
+		args = append([]string{"--tools", "read,grep,find,ls", "--no-session"}, ModelArgs(modelSpec)...)
+		args = append(args, "-p", prompt)
+	}
 	cmd := exec.CommandContext(ctx, piBinary, args...)
 	cmd.Dir = dir
 	stdout, err := cmd.StdoutPipe()
@@ -348,6 +466,12 @@ func buildPrompt(proj *model.Project, bp *model.Blueprint, history []model.ChatM
 			b.WriteString(fmt.Sprintf("%s: %s\n", m.Role, txt))
 		}
 	}
+	b.WriteString("\nAvailable Actions (emit in \"actions\" array to update the graph, gaps, and project context live):\n")
+	b.WriteString("- add_source (supports local path or Git URL), remove_source, update_notes, append_notes, set_target_stack, set_runtime_config\n")
+	b.WriteString("- upsert_node (add/edit App/Infra/Network node with id/layer/label/kind/platform/ip/ports/host_placement), delete_node\n")
+	b.WriteString("- upsert_edge (connect nodes with from/to/layer/protocol/relation/tls), delete_edge\n")
+	b.WriteString("- upsert_journey, delete_journey, set_placement\n")
+	b.WriteString("- upsert_gap, set_needs_human, trigger_probe, trigger_verify, trigger_fix\n")
 	b.WriteString("\nUser Message:\n" + userMsg + "\n\nReturn a single fenced ```json``` block with {\"reply\": \"...\", \"actions\": [...]}.\n")
 	return b.String()
 }
