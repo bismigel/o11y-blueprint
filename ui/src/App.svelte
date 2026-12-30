@@ -1792,9 +1792,10 @@
       </div>
 
       <div class="canvas-legend">
-        <span>── Verified / link</span>
-        <span style="color:#ef4444;">- - Visibility gap</span>
-        <span style="color:#a78bfa;">- - Runs on server/pod</span>
+        <span style="color:var(--app);">── Journey / link</span>
+        <span style="color:var(--danger);">- - Visibility gap</span>
+        <span style="color:var(--infra);">- - Runs on server/pod</span>
+        <span style="color:var(--ok);">- - OTel flow</span>
       </div>
     </div>
     {/if}
