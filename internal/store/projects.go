@@ -349,6 +349,7 @@ func nonEmptyStr(v, fb string) string {
 var projectRuntimeMetaKeys = []string{
 	"project", "repo_path", "generated_at", "otel_collectors",
 	"target_stack", "enabled_mcps",
+	"alerts_url", "grafana_url", "grafana_dashboards", "datadog_site",
 	"k8s_namespace", "prom_url", "logs_url", "traces_url",
 	"k8s_context", "k8s_dump", "prom_targets",
 }

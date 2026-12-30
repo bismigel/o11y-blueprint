@@ -273,3 +273,62 @@ func TestRegressionTrackingAndWebhook(t *testing.T) {
 		t.Fatalf("unexpected webhook payload: %q", gotBody)
 	}
 }
+
+func TestFetchLiveTelemetry(t *testing.T) {
+	ctx := context.Background()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/query":
+			q := r.URL.Query().Get("query")
+			switch {
+			case strings.Contains(q, "node_uname_info"):
+				_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"metric":{"instance":"10.0.0.12:9100","nodename":"worker-01"},"value":[1,"1"]}]}}`))
+			case strings.Contains(q, "node_cpu_seconds_total"):
+				_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"metric":{"instance":"10.0.0.12:9100"},"value":[1,"23.45"]}]}}`))
+			case strings.Contains(q, "node_memory_MemAvailable_bytes"):
+				_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"metric":{"instance":"10.0.0.12:9100"},"value":[1,"61.2"]}]}}`))
+			case strings.Contains(q, "container_cpu_usage_seconds_total"):
+				_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"metric":{"namespace":"prod","pod":"checkout-api-abc-123"},"value":[1,"42.5"]}]}}`))
+			case strings.Contains(q, "container_memory_working_set_bytes"):
+				_, _ = w.Write([]byte(`{"status":"success","data":{"result":[{"metric":{"namespace":"prod","pod":"checkout-api-abc-123"},"value":[1,"185.0"]}]}}`))
+			default:
+				_, _ = w.Write([]byte(`{"status":"success","data":{"result":[]}}`))
+			}
+		case "/api/v1/rules":
+			_, _ = w.Write([]byte(`{"status":"success","data":{"groups":[{"name":"checkout-alerts","rules":[{"name":"CheckoutApiHighErrorRate","type":"alerting","state":"inactive","labels":{"severity":"critical"}}]}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	bp := &model.Blueprint{
+		Project: "checkout",
+		Nodes: []model.Node{
+			{ID: "infra-host-worker-01", Layer: "infra", RuntimeType: "host", Label: "worker-01", IP: "10.0.0.12"},
+			{ID: "infra-deployment-checkout-api", Layer: "infra", Platform: "kubernetes", Service: "checkout-api", Namespace: "prod"},
+			{ID: "checkout-api", Layer: "app", Service: "checkout-api", Label: "Checkout API"},
+		},
+	}
+	snap := verify.FetchLiveTelemetry(ctx, bp, verify.TelemetryOptions{
+		PromURL:           ts.URL,
+		AlertsURL:         ts.URL,
+		GrafanaURL:        "https://grafana.example.com",
+		GrafanaDashboards: map[string]string{"host": "cluster-overview", "service": "checkout-slo"},
+		Namespace:         "prod",
+	})
+	hostT := snap.ByNode["infra-host-worker-01"]
+	if hostT.CPUPercent == nil || *hostT.CPUPercent != 23.5 || hostT.MemPercent == nil || *hostT.MemPercent != 61.2 {
+		t.Fatalf("unexpected host telemetry: %+v", hostT)
+	}
+	podT := snap.ByNode["infra-deployment-checkout-api"]
+	if podT.CPUMillicores == nil || *podT.CPUMillicores != 42.5 || podT.MemMiB == nil || *podT.MemMiB != 185.0 {
+		t.Fatalf("unexpected pod telemetry: %+v", podT)
+	}
+	if len(hostT.Links) == 0 || !strings.Contains(hostT.Links[0].URL, "grafana.example.com/d/cluster-overview") {
+		t.Fatalf("expected grafana host deep link, got %+v", hostT.Links)
+	}
+	if snap.TotalRules != 1 || len(snap.ProjectAlerts) != 1 {
+		t.Fatalf("expected 1 existing rule, got total=%d proj=%d", snap.TotalRules, len(snap.ProjectAlerts))
+	}
+}
