@@ -4,88 +4,116 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/bismigel/o11y-blueprint/internal/model"
 	_ "modernc.org/sqlite"
 )
 
-type SqliteStore struct {
-	db *sql.DB
+var ErrNotFound = errors.New("not found")
+
+type Store struct {
+	db   *sql.DB
+	path string
+}
+
+func (s *Store) Dir() string {
+	if s.path == "" || s.path == ":memory:" {
+		return "."
+	}
+	return filepath.Dir(s.path)
 }
 
 const schemaSQL = `
-CREATE TABLE IF NOT EXISTS snapshots (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	repo_key TEXT NOT NULL,
-	created_at TEXT NOT NULL,
-	verified_score INTEGER NOT NULL,
-	configured_score INTEGER NOT NULL,
-	app_score INTEGER NOT NULL,
-	infra_score INTEGER NOT NULL,
-	network_score INTEGER NOT NULL,
-	open_gaps INTEGER NOT NULL,
-	blueprint_json TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS nodes (
 	id TEXT PRIMARY KEY,
-	repo_key TEXT NOT NULL,
 	layer TEXT NOT NULL,
-	label TEXT NOT NULL,
-	kind TEXT NOT NULL,
-	pinned INTEGER NOT NULL DEFAULT 0,
-	pos_json TEXT NOT NULL,
-	node_json TEXT NOT NULL,
-	updated_at TEXT NOT NULL
+	node_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS edges (
 	id TEXT PRIMARY KEY,
-	repo_key TEXT NOT NULL,
 	layer TEXT NOT NULL,
-	from_id TEXT NOT NULL,
-	to_id TEXT NOT NULL,
-	relation TEXT NOT NULL,
-	edge_json TEXT NOT NULL,
-	updated_at TEXT NOT NULL
+	edge_json TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS work_items (
-	gap_key TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS journeys (
+	id TEXT PRIMARY KEY,
+	journey_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gaps (
+	id TEXT PRIMARY KEY,
 	layer TEXT NOT NULL,
 	target_id TEXT NOT NULL,
+	journey_id TEXT NOT NULL DEFAULT '',
 	rule_id TEXT NOT NULL,
 	severity TEXT NOT NULL,
-	phase INTEGER NOT NULL,
 	title TEXT NOT NULL,
 	status TEXT NOT NULL,
-	owner TEXT NOT NULL DEFAULT '',
-	milestone TEXT NOT NULL DEFAULT '',
-	external_ref TEXT NOT NULL DEFAULT '',
-	blast_radius INTEGER NOT NULL DEFAULT 0,
-	points_gain INTEGER NOT NULL DEFAULT 0,
+	pr_url TEXT NOT NULL DEFAULT '',
 	evidence_file TEXT NOT NULL DEFAULT '',
-	fix_snippet TEXT NOT NULL DEFAULT '',
-	acceptance_check TEXT NOT NULL DEFAULT '',
-	agent_prompt TEXT NOT NULL DEFAULT '',
+	target_url TEXT NOT NULL DEFAULT '',
+	recommendation_json TEXT NOT NULL DEFAULT '',
 	verification_receipt_json TEXT NOT NULL DEFAULT '',
 	updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS pins (
-	node_id TEXT PRIMARY KEY,
-	pos_json TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS snapshots (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	created_at TEXT NOT NULL,
+	overall INTEGER NOT NULL,
+	app INTEGER NOT NULL,
+	infra INTEGER NOT NULL,
+	network INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	context_notes TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_sources (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	project_id TEXT NOT NULL,
+	role TEXT NOT NULL,
+	path TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	UNIQUE(project_id, role, path)
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	project_id TEXT NOT NULL,
+	role TEXT NOT NULL,
+	content TEXT NOT NULL,
+	actions_json TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_states (
+	project_id TEXT PRIMARY KEY,
+	blueprint_json TEXT NOT NULL,
+	runtime_json TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
 `
 
-func OpenSqlite(dbPath string) (*SqliteStore, error) {
+func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		return nil, fmt.Errorf("create db directory: %w", err)
+		return nil, fmt.Errorf("mkdir db dir: %w", err)
 	}
 	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
@@ -94,163 +122,410 @@ func OpenSqlite(dbPath string) (*SqliteStore, error) {
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("init sqlite schema: %w", err)
+		return nil, fmt.Errorf("init schema: %w", err)
 	}
-	return &SqliteStore{db: db}, nil
+	// Lightweight additive migrations for existing DBs.
+	_, _ = db.Exec(`ALTER TABLE gaps ADD COLUMN priority TEXT NOT NULL DEFAULT 'P2'`)
+	_, _ = db.Exec(`ALTER TABLE gaps ADD COLUMN quick_win INTEGER NOT NULL DEFAULT 0`)
+	return &Store{db: db, path: dbPath}, nil
 }
 
-func (s *SqliteStore) Close() error {
+func (s *Store) Close() error {
 	if s.db != nil {
 		return s.db.Close()
 	}
 	return nil
 }
 
-func (s *SqliteStore) Ingest(ctx context.Context, repoKey string, bp *model.Blueprint, receipts map[string]model.VerificationReceipt) (*IngestResult, error) {
+func (s *Store) SetMeta(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
+func (s *Store) GetMeta(ctx context.Context, key string) (string, error) {
+	var v string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, key).Scan(&v)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return v, err
+}
+
+// SaveDiscovery persists the discovered topology and reconciles gaps using the strict state machine:
+//   - Newly detected gap -> open
+//   - Previously resolved gap reappearing -> regression
+//   - Previously open/agent_in_progress/needs_human gap disappearing from static scan -> implemented (NOT resolved!)
+func (s *Store) SaveDiscovery(ctx context.Context, bp *model.Blueprint) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key, value) VALUES('project', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, bp.Project); err != nil {
+		return err
+	}
+	if bp.RepoPath != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key, value) VALUES('repo_path', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, bp.RepoPath); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key, value) VALUES('generated_at', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, now); err != nil {
+		return err
+	}
+	otelJSON, _ := json.Marshal(bp.OTelCollectors)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key, value) VALUES('otel_collectors', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(otelJSON)); err != nil {
+		return err
+	}
+
+	// Replace topology tables (nodes, edges, journeys).
+	for _, tbl := range []string{"nodes", "edges", "journeys"} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+tbl); err != nil {
+			return err
+		}
+	}
+	for _, n := range bp.Nodes {
+		b, _ := json.Marshal(n)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO nodes(id, layer, node_json) VALUES(?, ?, ?)`, n.ID, n.Layer, string(b)); err != nil {
+			return err
+		}
+	}
+	for _, e := range bp.Edges {
+		b, _ := json.Marshal(e)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO edges(id, layer, edge_json) VALUES(?, ?, ?)`, e.ID, e.Layer, string(b)); err != nil {
+			return err
+		}
+	}
+	for _, j := range bp.Journeys {
+		b, _ := json.Marshal(j)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO journeys(id, journey_json) VALUES(?, ?)`, j.ID, string(b)); err != nil {
+			return err
+		}
+	}
+
+	// Load existing gaps for reconciliation.
+	existing, err := loadGapsTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	detected := make(map[string]model.Gap, len(bp.Gaps))
+	for _, g := range bp.Gaps {
+		detected[g.ID] = g
+	}
+
+	reconciled := make(map[string]model.Gap, len(existing)+len(detected))
+
+	// 1. Reconcile checks from current static discovery.
+	for id, g := range detected {
+		g.UpdatedAt = now
+		if prev, ok := existing[id]; ok {
+			g.PRURL = prev.PRURL
+			g.Recommendation = prev.Recommendation
+			g.Receipt = prev.Receipt
+			if g.Status == model.StatusImplemented {
+				// Statically present: keep resolved if already proven live, otherwise implemented.
+				if prev.Status == model.StatusResolved {
+					g.Status = model.StatusResolved
+				} else {
+					g.Status = model.StatusImplemented
+				}
+			} else {
+				// Statically missing: reopen resolved as regression, preserve agent/human workflow states.
+				switch prev.Status {
+				case model.StatusResolved:
+					g.Status = model.StatusRegression
+				case model.StatusAgentInProgress, model.StatusNeedsHuman, model.StatusRegression:
+					g.Status = prev.Status
+				default:
+					g.Status = model.StatusOpen
+				}
+			}
+		} else if g.Status == "" {
+			g.Status = model.StatusOpen
+		}
+		reconciled[id] = g
+	}
+
+	// Track valid target IDs from the current topology so removed/out-of-scope targets don't leave ghost gaps.
+	hasK8s := false
+	for _, n := range bp.Nodes {
+		if n.Layer == "infra" && n.Platform == "kubernetes" && n.RuntimeType != "collector" {
+			hasK8s = true
+			break
+		}
+	}
+	validTargets := make(map[string]bool, len(bp.Nodes)+len(bp.Edges))
+	for _, n := range bp.Nodes {
+		if hasK8s && n.Platform == "compose" {
+			continue
+		}
+		if n.RuntimeType == "collector" {
+			continue
+		}
+		validTargets[n.ID] = true
+	}
+	for _, e := range bp.Edges {
+		validTargets[e.ID] = true
+	}
+
+	// 2. Previously tracked gaps no longer missing in static discovery (only for targets still in topology).
+	for id, prev := range existing {
+		if _, stillMissing := detected[id]; stillMissing {
+			continue
+		}
+		if !validTargets[prev.TargetID] {
+			continue
+		}
+		g := prev
+		g.UpdatedAt = now
+		if prev.Status != model.StatusResolved {
+			// Fix seen in code/IaC, NOT yet proven live -> strictly `implemented`.
+			g.Status = model.StatusImplemented
+		}
+		reconciled[id] = g
+	}
+
+	// Replace gaps cleanly for removed/out-of-scope targets while preserving tracked statuses.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM gaps`); err != nil {
+		return err
+	}
+	for _, g := range reconciled {
+		if err := upsertGapTx(ctx, tx, g); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) SetAgentInProgress(ctx context.Context, gapID, prURL string) (*model.Gap, error) {
+	g, err := s.GetGap(ctx, gapID)
+	if err != nil {
+		return nil, err
+	}
+	g.Status = model.StatusAgentInProgress
+	g.PRURL = prURL
+	g.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := s.upsertGap(ctx, *g); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+func (s *Store) ResetGapToOpen(ctx context.Context, gapID string) (*model.Gap, error) {
+	g, err := s.GetGap(ctx, gapID)
+	if err != nil {
+		return nil, err
+	}
+	g.Status = model.StatusOpen
+	g.PRURL = ""
+	g.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := s.upsertGap(ctx, *g); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+func (s *Store) SetNeedsHuman(ctx context.Context, gapID string, rec model.Recommendation) (*model.Gap, error) {
+	g, err := s.GetGap(ctx, gapID)
+	if err != nil {
+		return nil, err
+	}
+	g.Status = model.StatusNeedsHuman
+	g.Recommendation = &rec
+	g.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := s.upsertGap(ctx, *g); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+func (s *Store) SetImplemented(ctx context.Context, gapID string) (*model.Gap, error) {
+	g, err := s.GetGap(ctx, gapID)
+	if err != nil {
+		return nil, err
+	}
+	if g.Status != model.StatusResolved {
+		g.Status = model.StatusImplemented
+		g.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		if err := s.upsertGap(ctx, *g); err != nil {
+			return nil, err
+		}
+	}
+	return g, nil
+}
+
+// RecordReceipt saves runtime validation output and strictly transitions:
+//   - pass -> resolved
+//   - fail on previously resolved -> regression
+func (s *Store) RecordReceipt(ctx context.Context, gapID string, receipt model.Receipt) (*model.Gap, error) {
+	g, err := s.GetGap(ctx, gapID)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if receipt.CheckedAt == "" {
+		receipt.CheckedAt = now
+	}
+	receipt.GapID = gapID
+	g.Receipt = &receipt
+	g.UpdatedAt = now
+
+	switch receipt.Status {
+	case "pass":
+		g.Status = model.StatusResolved
+	case "fail":
+		if g.Status == model.StatusResolved || g.Status == model.StatusImplemented {
+			g.Status = model.StatusRegression
+		}
+	}
+	if err := s.upsertGap(ctx, *g); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+func (s *Store) GetGap(ctx context.Context, gapID string) (*model.Gap, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, layer, target_id, journey_id, rule_id, severity, title, status,
+		       pr_url, evidence_file, target_url, recommendation_json, verification_receipt_json, updated_at,
+		       priority, quick_win
+		FROM gaps WHERE id = ?
+	`, gapID)
+	g, err := scanGap(row)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &g, nil
+}
+
+func (s *Store) ListGaps(ctx context.Context, layer, status string) ([]model.Gap, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	existing, err := loadWorkItemsTx(ctx, tx)
+	m, err := loadGapsTx(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	pins, err := loadPinsTx(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-
-	items, impl, res, reg := ReconcileWorkItems(existing, bp.Gaps, receipts, now)
-	itemMap := make(map[string]model.WorkItem, len(items))
-	for _, it := range items {
-		itemMap[it.GapKey] = it
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO work_items (
-				gap_key, layer, target_id, rule_id, severity, phase, title, status,
-				owner, milestone, external_ref, blast_radius, points_gain,
-				evidence_file, fix_snippet, acceptance_check, agent_prompt,
-				verification_receipt_json, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(gap_key) DO UPDATE SET
-				layer=excluded.layer, target_id=excluded.target_id, rule_id=excluded.rule_id,
-				severity=excluded.severity, phase=excluded.phase, title=excluded.title,
-				status=excluded.status, owner=excluded.owner, milestone=excluded.milestone,
-				external_ref=excluded.external_ref, blast_radius=excluded.blast_radius,
-				points_gain=excluded.points_gain, evidence_file=excluded.evidence_file,
-				fix_snippet=excluded.fix_snippet, acceptance_check=excluded.acceptance_check,
-				agent_prompt=excluded.agent_prompt,
-				verification_receipt_json=excluded.verification_receipt_json,
-				updated_at=excluded.updated_at
-		`, it.GapKey, it.Layer, it.TargetID, it.RuleID, it.Severity, it.Phase, it.Title, it.Status,
-			it.Owner, it.Milestone, it.ExternalRef, it.BlastRadius, it.PointsGain,
-			it.EvidenceFile, it.FixSnippet, it.AcceptanceCheck, it.AgentPrompt,
-			it.VerificationReceiptJSON, it.UpdatedAt); err != nil {
-			return nil, err
+	out := make([]model.Gap, 0, len(m))
+	for _, g := range m {
+		if layer != "" && g.Layer != layer {
+			continue
 		}
-	}
-
-	// Replace nodes and edges for this repoKey.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM nodes WHERE repo_key = ?`, repoKey); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM edges WHERE repo_key = ?`, repoKey); err != nil {
-		return nil, err
-	}
-
-	cp := cloneBlueprint(bp)
-	applyPinsToBlueprint(cp, pins)
-	cp.WorkItems = sortedWorkItems(itemMap)
-
-	for layerName, layer := range cp.Layers {
-		for _, n := range layer.Nodes {
-			posJSON, _ := json.Marshal(n.Pos)
-			nodeJSON, _ := json.Marshal(n)
-			pinnedInt := 0
-			if n.Pinned {
-				pinnedInt = 1
-			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT OR REPLACE INTO nodes (id, repo_key, layer, label, kind, pinned, pos_json, node_json, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			`, n.ID, repoKey, layerName, n.Label, n.Kind, pinnedInt, string(posJSON), string(nodeJSON), now); err != nil {
-				return nil, err
-			}
+		if status != "" && g.Status != status {
+			continue
 		}
-		for _, e := range layer.Edges {
-			edgeJSON, _ := json.Marshal(e)
-			if _, err := tx.ExecContext(ctx, `
-				INSERT OR REPLACE INTO edges (id, repo_key, layer, from_id, to_id, relation, edge_json, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			`, e.ID, repoKey, layerName, e.From, e.To, e.Relation, string(edgeJSON), now); err != nil {
-				return nil, err
-			}
+		out = append(out, g)
+	}
+	// Preserve priority & quick_win in memory by computing on load if missing.
+	sort.Slice(out, func(i, j int) bool {
+		pi, pj := prioRank(out[i].Priority), prioRank(out[j].Priority)
+		if pi != pj {
+			return pi < pj
 		}
-	}
-
-	bpJSON, err := json.Marshal(cp)
-	if err != nil {
-		return nil, err
-	}
-	vScore, cScore, appS, infraS, netS := extractScores(cp)
-	r, err := tx.ExecContext(ctx, `
-		INSERT INTO snapshots (repo_key, created_at, verified_score, configured_score, app_score, infra_score, network_score, open_gaps, blueprint_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, repoKey, now, vScore, cScore, appS, infraS, netS, countOpen(items), string(bpJSON))
-	if err != nil {
-		return nil, err
-	}
-	snapID, _ := r.LastInsertId()
-
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &IngestResult{
-		SnapshotID:      snapID,
-		VerifiedScore:   vScore,
-		ConfiguredScore: cScore,
-		Implemented:     impl,
-		Resolved:        res,
-		Regressed:       reg,
-	}, nil
+		if out[i].QuickWin != out[j].QuickWin {
+			return out[i].QuickWin
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }
 
-func (s *SqliteStore) LatestBlueprint(ctx context.Context) (*model.Blueprint, error) {
-	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT blueprint_json FROM snapshots ORDER BY id DESC LIMIT 1`).Scan(&raw)
-	if err == sql.ErrNoRows {
-		return nil, nil
+func prioRank(p string) int {
+	switch p {
+	case "P0":
+		return 0
+	case "P1":
+		return 1
+	default:
+		return 2
 	}
-	if err != nil {
-		return nil, err
-	}
-	var bp model.Blueprint
-	if err := json.Unmarshal([]byte(raw), &bp); err != nil {
-		return nil, err
-	}
-	items, err := s.ListWorkItems(ctx, WorkItemFilter{})
-	if err != nil {
-		return nil, err
-	}
-	bp.WorkItems = items
-	pins, err := s.Pins(ctx)
-	if err != nil {
-		return nil, err
-	}
-	applyPinsToBlueprint(&bp, pins)
-	return &bp, nil
 }
 
-func (s *SqliteStore) Snapshots(ctx context.Context, limit int) ([]model.Snapshot, error) {
+func (s *Store) LoadBlueprint(ctx context.Context) (*model.Blueprint, error) {
+	proj, _ := s.GetMeta(ctx, "project")
+	repo, _ := s.GetMeta(ctx, "repo_path")
+	genAt, _ := s.GetMeta(ctx, "generated_at")
+	var otelCols []string
+	if raw, _ := s.GetMeta(ctx, "otel_collectors"); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &otelCols)
+	}
+
+	bp := &model.Blueprint{
+		Project:        proj,
+		RepoPath:       repo,
+		GeneratedAt:    genAt,
+		OTelCollectors: otelCols,
+		Journeys:       []model.Journey{},
+		Nodes:          []model.Node{},
+		Edges:          []model.Edge{},
+		Gaps:           []model.Gap{},
+	}
+
+	if rows, err := s.db.QueryContext(ctx, `SELECT node_json FROM nodes ORDER BY id`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var raw string
+			if rows.Scan(&raw) == nil {
+				var n model.Node
+				if json.Unmarshal([]byte(raw), &n) == nil {
+					bp.Nodes = append(bp.Nodes, n)
+				}
+			}
+		}
+	}
+	if rows, err := s.db.QueryContext(ctx, `SELECT edge_json FROM edges ORDER BY id`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var raw string
+			if rows.Scan(&raw) == nil {
+				var e model.Edge
+				if json.Unmarshal([]byte(raw), &e) == nil {
+					bp.Edges = append(bp.Edges, e)
+				}
+			}
+		}
+	}
+	if rows, err := s.db.QueryContext(ctx, `SELECT journey_json FROM journeys ORDER BY id`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var raw string
+			if rows.Scan(&raw) == nil {
+				var j model.Journey
+				if json.Unmarshal([]byte(raw), &j) == nil {
+					bp.Journeys = append(bp.Journeys, j)
+				}
+			}
+		}
+	}
+	gaps, err := s.ListGaps(ctx, "", "")
+	if err != nil {
+		return nil, err
+	}
+	bp.Gaps = gaps
+	return bp, nil
+}
+
+func (s *Store) SaveSnapshot(ctx context.Context, sc model.ScoreSummary) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO snapshots(created_at, overall, app, infra, network) VALUES(?, ?, ?, ?, ?)
+	`, now, sc.Overall, sc.App, sc.Infra, sc.Network)
+	return err
+}
+
+func (s *Store) Snapshots(ctx context.Context, limit int) ([]model.Snapshot, error) {
 	if limit <= 0 {
-		limit = 50
+		limit = 30
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, repo_key, created_at, verified_score, configured_score, app_score, infra_score, network_score, open_gaps
-		FROM snapshots ORDER BY id DESC LIMIT ?
-	`, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, created_at, overall, app, infra, network FROM snapshots ORDER BY id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -258,186 +533,114 @@ func (s *SqliteStore) Snapshots(ctx context.Context, limit int) ([]model.Snapsho
 	var out []model.Snapshot
 	for rows.Next() {
 		var sn model.Snapshot
-		if err := rows.Scan(&sn.ID, &sn.RepoKey, &sn.CreatedAt, &sn.VerifiedScore, &sn.ConfiguredScore, &sn.AppScore, &sn.InfraScore, &sn.NetworkScore, &sn.OpenGaps); err != nil {
+		if err := rows.Scan(&sn.ID, &sn.CreatedAt, &sn.Overall, &sn.App, &sn.Infra, &sn.Network); err != nil {
 			return nil, err
 		}
 		out = append(out, sn)
 	}
-	// Reverse to chronological order for sparklines.
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
 	}
 	return out, rows.Err()
 }
 
-func (s *SqliteStore) ListWorkItems(ctx context.Context, filter WorkItemFilter) ([]model.WorkItem, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	m, err := loadWorkItemsTx(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	var bp *model.Blueprint
-	if filter.SPOFOnly {
-		var raw string
-		if err := tx.QueryRowContext(ctx, `SELECT blueprint_json FROM snapshots ORDER BY id DESC LIMIT 1`).Scan(&raw); err == nil {
-			var parsed model.Blueprint
-			if json.Unmarshal([]byte(raw), &parsed) == nil {
-				bp = &parsed
-			}
-		}
-	}
-	return filterWorkItems(sortedWorkItems(m), filter, bp), nil
-}
-
-func (s *SqliteStore) GetWorkItem(ctx context.Context, gapKey string) (*model.WorkItem, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT gap_key, layer, target_id, rule_id, severity, phase, title, status,
-		       owner, milestone, external_ref, blast_radius, points_gain,
-		       evidence_file, fix_snippet, acceptance_check, agent_prompt,
-		       verification_receipt_json, updated_at
-		FROM work_items WHERE gap_key = ?
-	`, gapKey)
-	wi, err := scanWorkItem(row)
-	if err == sql.ErrNoRows {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &wi, nil
-}
-
-func (s *SqliteStore) UpdateWorkItem(ctx context.Context, gapKey string, patch WorkItemPatch) (*model.WorkItem, error) {
-	wi, err := s.GetWorkItem(ctx, gapKey)
-	if err != nil {
-		return nil, err
-	}
-	if patch.Status != nil {
-		if err := ValidateManualStatus(*patch.Status); err != nil {
-			return nil, err
-		}
-		wi.Status = *patch.Status
-	}
-	if patch.Owner != nil {
-		wi.Owner = *patch.Owner
-	}
-	if patch.Milestone != nil {
-		wi.Milestone = *patch.Milestone
-	}
-	if patch.ExternalRef != nil {
-		wi.ExternalRef = *patch.ExternalRef
-	}
-	wi.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if _, err := s.db.ExecContext(ctx, `
-		UPDATE work_items SET status=?, owner=?, milestone=?, external_ref=?, updated_at=? WHERE gap_key=?
-	`, wi.Status, wi.Owner, wi.Milestone, wi.ExternalRef, wi.UpdatedAt, wi.GapKey); err != nil {
-		return nil, err
-	}
-	return wi, nil
-}
-
-func (s *SqliteStore) RecordVerification(ctx context.Context, gapKey string, receipt model.VerificationReceipt) (*model.WorkItem, error) {
-	wi, err := s.GetWorkItem(ctx, gapKey)
-	if err != nil {
-		return nil, err
-	}
-	applyReceipt(wi, receipt, time.Now().UTC().Format(time.RFC3339))
-	if _, err := s.db.ExecContext(ctx, `
-		UPDATE work_items SET status=?, verification_receipt_json=?, updated_at=? WHERE gap_key=?
-	`, wi.Status, wi.VerificationReceiptJSON, wi.UpdatedAt, wi.GapKey); err != nil {
-		return nil, err
-	}
-	return wi, nil
-}
-
-func (s *SqliteStore) SavePin(ctx context.Context, nodeID string, pos model.Position) error {
-	now := time.Now().UTC().Format(time.RFC3339)
-	b, err := json.Marshal(pos)
+func (s *Store) upsertGap(ctx context.Context, g model.Gap) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO pins (node_id, pos_json, updated_at) VALUES (?, ?, ?)
-		ON CONFLICT(node_id) DO UPDATE SET pos_json=excluded.pos_json, updated_at=excluded.updated_at
-	`, nodeID, string(b), now)
+	defer func() { _ = tx.Rollback() }()
+	if err := upsertGapTx(ctx, tx, g); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func upsertGapTx(ctx context.Context, tx *sql.Tx, g model.Gap) error {
+	recJSON, receiptJSON := "", ""
+	if g.Recommendation != nil {
+		b, _ := json.Marshal(g.Recommendation)
+		recJSON = string(b)
+	}
+	if g.Receipt != nil {
+		b, _ := json.Marshal(g.Receipt)
+		receiptJSON = string(b)
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO gaps(
+			id, layer, target_id, journey_id, rule_id, severity, title, status,
+			pr_url, evidence_file, target_url, recommendation_json, verification_receipt_json, updated_at,
+			priority, quick_win
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			layer=excluded.layer, target_id=excluded.target_id, journey_id=excluded.journey_id,
+			rule_id=excluded.rule_id, severity=excluded.severity, title=excluded.title,
+			status=excluded.status, pr_url=excluded.pr_url, evidence_file=excluded.evidence_file,
+			target_url=excluded.target_url, recommendation_json=excluded.recommendation_json,
+			verification_receipt_json=excluded.verification_receipt_json, updated_at=excluded.updated_at,
+			priority=excluded.priority, quick_win=excluded.quick_win
+	`, g.ID, g.Layer, g.TargetID, g.JourneyID, g.RuleID, g.Severity, g.Title, g.Status,
+		g.PRURL, g.EvidenceFile, g.TargetURL, recJSON, receiptJSON, g.UpdatedAt,
+		g.Priority, boolToInt(g.QuickWin))
 	return err
 }
 
-func (s *SqliteStore) Pins(ctx context.Context) (map[string]model.Position, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, err
+func boolToInt(b bool) int {
+	if b {
+		return 1
 	}
-	defer func() { _ = tx.Rollback() }()
-	return loadPinsTx(ctx, tx)
+	return 0
 }
 
-func loadPinsTx(ctx context.Context, tx *sql.Tx) (map[string]model.Position, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT node_id, pos_json FROM pins`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make(map[string]model.Position)
-	for rows.Next() {
-		var id, raw string
-		if err := rows.Scan(&id, &raw); err != nil {
-			return nil, err
-		}
-		var pos model.Position
-		if err := json.Unmarshal([]byte(raw), &pos); err == nil {
-			out[id] = pos
-		}
-	}
-	return out, rows.Err()
-}
-
-func loadWorkItemsTx(ctx context.Context, tx *sql.Tx) (map[string]model.WorkItem, error) {
+func loadGapsTx(ctx context.Context, tx *sql.Tx) (map[string]model.Gap, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT gap_key, layer, target_id, rule_id, severity, phase, title, status,
-		       owner, milestone, external_ref, blast_radius, points_gain,
-		       evidence_file, fix_snippet, acceptance_check, agent_prompt,
-		       verification_receipt_json, updated_at
-		FROM work_items
+		SELECT id, layer, target_id, journey_id, rule_id, severity, title, status,
+		       pr_url, evidence_file, target_url, recommendation_json, verification_receipt_json, updated_at,
+		       priority, quick_win
+		FROM gaps
 	`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make(map[string]model.WorkItem)
+	out := map[string]model.Gap{}
 	for rows.Next() {
-		wi, err := scanWorkItem(rows)
+		g, err := scanGap(rows)
 		if err != nil {
 			return nil, err
 		}
-		out[wi.GapKey] = wi
+		out[g.ID] = g
 	}
 	return out, rows.Err()
 }
 
-type rowScanner interface {
+type scanner interface {
 	Scan(dest ...any) error
 }
 
-func scanWorkItem(r rowScanner) (model.WorkItem, error) {
-	var wi model.WorkItem
+func scanGap(r scanner) (model.Gap, error) {
+	var g model.Gap
+	var recJSON, receiptJSON string
+	var qw int
 	if err := r.Scan(
-		&wi.GapKey, &wi.Layer, &wi.TargetID, &wi.RuleID, &wi.Severity, &wi.Phase, &wi.Title, &wi.Status,
-		&wi.Owner, &wi.Milestone, &wi.ExternalRef, &wi.BlastRadius, &wi.PointsGain,
-		&wi.EvidenceFile, &wi.FixSnippet, &wi.AcceptanceCheck, &wi.AgentPrompt,
-		&wi.VerificationReceiptJSON, &wi.UpdatedAt,
+		&g.ID, &g.Layer, &g.TargetID, &g.JourneyID, &g.RuleID, &g.Severity, &g.Title, &g.Status,
+		&g.PRURL, &g.EvidenceFile, &g.TargetURL, &recJSON, &receiptJSON, &g.UpdatedAt,
+		&g.Priority, &qw,
 	); err != nil {
-		return wi, err
+		return g, err
 	}
-	if wi.VerificationReceiptJSON != "" {
-		var rec model.VerificationReceipt
-		if json.Unmarshal([]byte(wi.VerificationReceiptJSON), &rec) == nil {
-			wi.VerificationReceipt = &rec
+	g.QuickWin = qw != 0
+	if recJSON != "" {
+		var rec model.Recommendation
+		if json.Unmarshal([]byte(recJSON), &rec) == nil {
+			g.Recommendation = &rec
 		}
 	}
-	return wi, nil
+	if receiptJSON != "" {
+		var rec model.Receipt
+		if json.Unmarshal([]byte(receiptJSON), &rec) == nil {
+			g.Receipt = &rec
+		}
+	}
+	return g, nil
 }

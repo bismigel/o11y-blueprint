@@ -11,14 +11,15 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/bismigel/o11y-blueprint/internal/dispatch"
-	"github.com/bismigel/o11y-blueprint/internal/export"
+	"github.com/bismigel/o11y-blueprint/internal/graph"
 	"github.com/bismigel/o11y-blueprint/internal/model"
-	"github.com/bismigel/o11y-blueprint/internal/policy"
 	"github.com/bismigel/o11y-blueprint/internal/probes"
+	"github.com/bismigel/o11y-blueprint/internal/remediate"
 	"github.com/bismigel/o11y-blueprint/internal/scorer"
 	"github.com/bismigel/o11y-blueprint/internal/server"
 	"github.com/bismigel/o11y-blueprint/internal/store"
+	"github.com/bismigel/o11y-blueprint/internal/verify"
+	"github.com/bismigel/o11y-blueprint/ui"
 )
 
 type multiFlag []string
@@ -26,35 +27,35 @@ type multiFlag []string
 func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
+const defaultDB = ".o11y-blueprint/workspace.db"
+
 func main() {
 	if len(os.Args) < 2 {
-		printUsage()
+		usage()
 		os.Exit(1)
 	}
-	cmd := os.Args[1]
-	args := os.Args[2:]
 	var err error
-	switch cmd {
-	case "scan", "all":
-		err = cmdScan(args)
-	case "workspace":
-		err = cmdWorkspace(args)
-	case "plan":
-		err = cmdPlan(args)
+	switch os.Args[1] {
+	case "init":
+		err = cmdInit(os.Args[2:])
+	case "probe":
+		err = cmdProbe(os.Args[2:])
+	case "fix":
+		err = cmdFix(os.Args[2:])
 	case "verify":
-		err = cmdVerify(args)
-	case "dispatch":
-		err = cmdDispatch(args)
+		err = cmdVerify(os.Args[2:])
+	case "score":
+		err = cmdScore(os.Args[2:])
 	case "export":
-		err = cmdExport(args)
+		err = cmdExport(os.Args[2:])
 	case "serve":
-		err = cmdServe(args)
+		err = cmdServe(os.Args[2:])
 	case "-h", "--help", "help":
-		printUsage()
+		usage()
 		return
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n", cmd)
-		printUsage()
+		fmt.Fprintf(os.Stderr, "unknown command %q\n", os.Args[1])
+		usage()
 		os.Exit(1)
 	}
 	if err != nil {
@@ -63,297 +64,116 @@ func main() {
 	}
 }
 
-func printUsage() {
-	fmt.Println(`o11y-blueprint — single-binary observability blueprint & verification engine
+func usage() {
+	fmt.Println(`o11y-blueprint v1 — 4-stage verified observability loop
 
 Usage:
-  o11y-blueprint scan <app-path> [--iac ...] [--k8s-dump ...] [--prom-targets ...] [--out report.html] [--mode strict|assisted|yolo]
-  o11y-blueprint workspace init [blueprint.json] [--db .o11y-blueprint/workspace.db]
-  o11y-blueprint workspace ingest <app-path> [--iac ...] [--k8s-dump ...] [--prom-targets ...] [--db ...] [--mode ...]
-  o11y-blueprint plan [--phase 1|2|3] [--next] [--db ...]
-  o11y-blueprint verify [gap_key | --all] [--target URL] [--method http-probe|tls-check] [--db ...] [--mode ...]
-  o11y-blueprint dispatch <gap_key> [--phase 1|2|3] [--repo .] [--db ...] [--mode ...]
-  o11y-blueprint export grafana [--in blueprint.json] [--out ./grafana] [--db ...]
-  o11y-blueprint serve [--port 4173] [--db .o11y-blueprint/workspace.db] [--mode strict|assisted|yolo]`)
+  o11y-blueprint init [--db .o11y-blueprint/workspace.db]
+  o11y-blueprint probe <path> [--iac ...] [--k8s-dump ...] [--prom-targets ...] [--deep-pi] [--db ...]
+  o11y-blueprint fix <gap_id> [--repo .] [--db ...]
+  o11y-blueprint verify [gap_id | --all] [--k8s-dump ...] [--prom-targets ...] [--prom-url ...] [--target ...] [--db ...]
+  o11y-blueprint score [--db ...]
+  o11y-blueprint export [--html <path>] [--md <path>] [--db ...]
+  o11y-blueprint serve [--port 4173] [--db ...]`)
 }
 
-func cmdScan(args []string) error {
-	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+func cmdInit(args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	var dbPath string
+	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	fmt.Printf("Initialized workspace at %s\n", dbPath)
+	return nil
+}
+
+func cmdProbe(args []string) error {
+	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
 	var iac multiFlag
 	var prom multiFlag
-	var k8sDump, outHTML, mode string
+	var k8sDump, dbPath string
+	var deepPi bool
 	fs.Var(&iac, "iac", "External IaC file or directory (repeatable)")
-	fs.Var(&prom, "prom-targets", "Prometheus targets JSON snapshot (repeatable)")
+	fs.Var(&prom, "prom-targets", "Prometheus targets JSON snapshot (saved for verify)")
 	fs.StringVar(&k8sDump, "k8s-dump", "", "Kubernetes List JSON snapshot")
-	fs.StringVar(&outHTML, "out", "", "Output HTML report path (default: <app>/.o11y-blueprint/report.html)")
-	fs.StringVar(&mode, "mode", "", "Policy mode: strict | assisted | yolo")
+	fs.BoolVar(&deepPi, "deep-pi", false, "Run read-only pi skills for semantic discovery")
+	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
 
-	appPath, rest := extractPositional(args)
-	if appPath == "" {
-		return errors.New("scan requires <app-path>")
+	repoPath, rest := extractPositional(args)
+	if repoPath == "" {
+		return errors.New("probe requires <path>")
 	}
 	if err := fs.Parse(rest); err != nil {
 		return err
 	}
 
-	cfg, err := probes.LoadConfig(appPath)
-	if err != nil {
-		return err
-	}
-	pol, err := policy.Resolve(mode, cfg.Mode, cfg.Allowlist, cfg.MaxConcurrency, cfg.TimeoutSeconds)
-	if err != nil {
-		return err
-	}
-
 	ctx := context.Background()
-	bp, receipts, err := probes.Run(ctx, probes.Options{
-		AppPath:     appPath,
-		IaCPaths:    iac,
-		K8sDump:     k8sDump,
-		PromTargets: prom,
-		Policy:      pol,
-		Config:      cfg,
+	raw, err := probes.Run(ctx, probes.Options{
+		RepoPath: repoPath, IaCPaths: iac, K8sDump: k8sDump, DeepPi: deepPi,
 	})
 	if err != nil {
 		return err
 	}
-	scorer.ScoreAndPlan(bp, nil)
+	bp := graph.Build(raw)
 
-	mem := store.NewMemoryStore()
-	if _, err := mem.Ingest(ctx, bp.Project, bp, receipts); err != nil {
-		return err
-	}
-	bp, _ = mem.LatestBlueprint(ctx)
-
-	outDir := filepath.Join(appPath, ".o11y-blueprint")
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return err
-	}
-	bpPath := filepath.Join(outDir, "blueprint.json")
-	bpBytes, _ := json.MarshalIndent(bp, "", "  ")
-	if err := os.WriteFile(bpPath, append(bpBytes, '\n'), 0o644); err != nil {
-		return err
-	}
-
-	if outHTML == "" {
-		outHTML = filepath.Join(outDir, "report.html")
-	}
-	ov, _ := probes.LoadOverrides(appPath)
-	snaps, _ := mem.Snapshots(ctx, 10)
-	if err := export.WriteReportHTML(outHTML, bp, ov, snaps); err != nil {
-		return err
-	}
-
-	fmt.Printf("Blueprint: %s\n", bpPath)
-	fmt.Printf("Report:    %s\n", outHTML)
-	fmt.Printf("Mode: %s | Verified %d | Configured %d (App %d | Infra %d | Network %d)\n",
-		pol.Mode, bp.Scores.VerifiedScore, bp.Scores.ConfiguredScore,
-		bp.Scores.Layers.App, bp.Scores.Layers.Infra, bp.Scores.Layers.Network)
-	if bp.GraphMetrics != nil && len(bp.GraphMetrics.SPOFs) > 0 {
-		fmt.Printf("SPOFs (%d): %s\n", len(bp.GraphMetrics.SPOFs), strings.Join(bp.GraphMetrics.SPOFs, ", "))
-	}
-	for i := 0; i < len(bp.Gaps) && i < 3; i++ {
-		g := bp.Gaps[i]
-		fmt.Printf("  [%s] P%d %s — %s (blast=%d)\n", g.Severity, g.Phase, g.ID, g.Title, g.BlastRadius)
-	}
-	return nil
-}
-
-func cmdWorkspace(args []string) error {
-	if len(args) < 1 {
-		return errors.New("workspace requires subcommand: init | ingest")
-	}
-	sub := args[0]
-	rest := args[1:]
-	switch sub {
-	case "init":
-		fs := flag.NewFlagSet("workspace init", flag.ContinueOnError)
-		var dbPath string
-		fs.StringVar(&dbPath, "db", ".o11y-blueprint/workspace.db", "SQLite workspace DB path")
-		bpFile, flagArgs := extractPositional(rest)
-		if err := fs.Parse(flagArgs); err != nil {
-			return err
-		}
-		st, err := store.OpenSqlite(dbPath)
-		if err != nil {
-			return err
-		}
-		defer st.Close()
-		if bpFile != "" {
-			b, err := os.ReadFile(bpFile)
-			if err != nil {
-				return err
-			}
-			var bp model.Blueprint
-			if err := json.Unmarshal(b, &bp); err != nil {
-				return err
-			}
-			if _, err := st.Ingest(context.Background(), bp.Project, &bp, bp.Receipts); err != nil {
-				return err
-			}
-		}
-		fmt.Printf("Initialized workspace at %s\n", dbPath)
-		return nil
-
-	case "ingest":
-		fs := flag.NewFlagSet("workspace ingest", flag.ContinueOnError)
-		var iac multiFlag
-		var prom multiFlag
-		var k8sDump, dbPath, mode string
-		fs.Var(&iac, "iac", "External IaC file or directory (repeatable)")
-		fs.Var(&prom, "prom-targets", "Prometheus targets JSON snapshot (repeatable)")
-		fs.StringVar(&k8sDump, "k8s-dump", "", "Kubernetes List JSON snapshot")
-		fs.StringVar(&dbPath, "db", ".o11y-blueprint/workspace.db", "SQLite workspace DB path")
-		fs.StringVar(&mode, "mode", "", "Policy mode: strict | assisted | yolo")
-
-		appPath, flagArgs := extractPositional(rest)
-		if appPath == "" {
-			return errors.New("workspace ingest requires <app-path>")
-		}
-		if err := fs.Parse(flagArgs); err != nil {
-			return err
-		}
-		cfg, err := probes.LoadConfig(appPath)
-		if err != nil {
-			return err
-		}
-		pol, err := policy.Resolve(mode, cfg.Mode, cfg.Allowlist, cfg.MaxConcurrency, cfg.TimeoutSeconds)
-		if err != nil {
-			return err
-		}
-		st, err := store.OpenSqlite(dbPath)
-		if err != nil {
-			return err
-		}
-		defer st.Close()
-
-		ctx := context.Background()
-		bp, receipts, err := probes.Run(ctx, probes.Options{
-			AppPath: appPath, IaCPaths: iac, K8sDump: k8sDump, PromTargets: prom, Policy: pol, Config: cfg,
-		})
-		if err != nil {
-			return err
-		}
-		existingItems, _ := st.ListWorkItems(ctx, store.WorkItemFilter{})
-		scorer.ScoreAndPlan(bp, existingItems)
-		res, err := st.Ingest(ctx, bp.Project, bp, receipts)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("Ingested %s (snapshot #%d): Verified %d | Configured %d | implemented=%d resolved=%d regressed=%d\n",
-			bp.Project, res.SnapshotID, res.VerifiedScore, res.ConfiguredScore, len(res.Implemented), len(res.Resolved), len(res.Regressed))
-		return nil
-
-	default:
-		return fmt.Errorf("unknown workspace subcommand %q", sub)
-	}
-}
-
-func cmdPlan(args []string) error {
-	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
-	var phase int
-	var next bool
-	var dbPath string
-	fs.IntVar(&phase, "phase", 0, "Filter to phase 1, 2, or 3")
-	fs.BoolVar(&next, "next", false, "Print only the highest-priority next task")
-	fs.StringVar(&dbPath, "db", ".o11y-blueprint/workspace.db", "SQLite workspace DB path")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	st, err := store.OpenSqlite(dbPath)
+	st, err := store.Open(dbPath)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	bp, err := st.LatestBlueprint(context.Background())
-	if err != nil || bp == nil || bp.Plan == nil {
-		return errors.New("no blueprint found in workspace; run workspace ingest first")
+
+	if err := st.SaveDiscovery(ctx, bp); err != nil {
+		return err
 	}
-	for _, ph := range bp.Plan.Phases {
-		if phase > 0 && ph.Phase != phase {
-			continue
-		}
-		fmt.Printf("\n%s (+%d pts)\n", ph.Name, ph.PointsGain)
-		for _, t := range ph.Tasks {
-			fmt.Printf("  [%s] %s (+%d pts, blast=%d) — %s\n", t.Severity, t.GapID, t.PointsGain, t.BlastRadius, t.Title)
-			if next {
-				fmt.Printf("\nAgent Prompt:\n%s\n", t.AgentPrompt)
-				return nil
-			}
-		}
+	if k8sDump != "" {
+		_ = st.SetMeta(ctx, "k8s_dump", k8sDump)
 	}
+	if len(prom) > 0 {
+		b, _ := json.Marshal([]string(prom))
+		_ = st.SetMeta(ctx, "prom_targets", string(b))
+	}
+
+	loaded, err := st.LoadBlueprint(ctx)
+	if err != nil {
+		return err
+	}
+	sc := scorer.Calculate(loaded)
+	_ = st.SaveSnapshot(ctx, sc)
+
+	fmt.Printf("Probed %s -> %d nodes, %d edges, %d journeys, %d gaps\n",
+		loaded.Project, len(loaded.Nodes), len(loaded.Edges), len(loaded.Journeys), len(loaded.Gaps))
+	fmt.Printf("Validated Score: Overall %d%% | App %d%% | Infra %d%% | Network %d%% (resolved %d/%d, implemented %d)\n",
+		sc.Overall, sc.App, sc.Infra, sc.Network, sc.ResolvedChecks, sc.TotalChecks, sc.ImplementedChecks)
 	return nil
 }
 
-func cmdVerify(args []string) error {
-	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
-	var all bool
-	var target, method, dbPath, mode string
-	fs.BoolVar(&all, "all", false, "Verify all open/implemented items with endpoints")
-	fs.StringVar(&target, "target", "", "Read-only verification target URL/host")
-	fs.StringVar(&method, "method", "http-probe", "Verification method: http-probe | tls-check")
-	fs.StringVar(&dbPath, "db", ".o11y-blueprint/workspace.db", "SQLite workspace DB path")
-	fs.StringVar(&mode, "mode", "", "Policy mode: strict | assisted | yolo")
-	gapKey, flagArgs := extractPositional(args)
-	if err := fs.Parse(flagArgs); err != nil {
-		return err
-	}
-	cfg, _ := probes.LoadConfig(".")
-	pol, err := policy.Resolve(mode, cfg.Mode, cfg.Allowlist, cfg.MaxConcurrency, cfg.TimeoutSeconds)
-	if err != nil {
-		return err
-	}
-	if !all && gapKey == "" {
-		return errors.New("verify requires <gap_key> or --all")
-	}
-	receipt, err := probes.VerifyLive(context.Background(), pol, gapKey, target, method)
-	if err != nil {
-		return err
-	}
-	if st, err := store.OpenSqlite(dbPath); err == nil {
-		defer st.Close()
-		if gapKey != "" {
-			_, _ = st.RecordVerification(context.Background(), gapKey, receipt)
-		}
-	}
-	b, _ := json.MarshalIndent(receipt, "", "  ")
-	fmt.Println(string(b))
-	return nil
-}
+func cmdFix(args []string) error {
+	fs := flag.NewFlagSet("fix", flag.ContinueOnError)
+	var repoPath, dbPath string
+	fs.StringVar(&repoPath, "repo", "", "Repository path (default: probed repo_path)")
+	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
 
-func cmdDispatch(args []string) error {
-	fs := flag.NewFlagSet("dispatch", flag.ContinueOnError)
-	var phase int
-	var repo, dbPath, mode string
-	fs.IntVar(&phase, "phase", 0, "Batch dispatch all tasks in phase (yolo mode only)")
-	fs.StringVar(&repo, "repo", ".", "Target git repository path")
-	fs.StringVar(&dbPath, "db", ".o11y-blueprint/workspace.db", "SQLite workspace DB path")
-	fs.StringVar(&mode, "mode", "", "Policy mode: strict | assisted | yolo")
-	gapKey, flagArgs := extractPositional(args)
-	if err := fs.Parse(flagArgs); err != nil {
+	gapID, rest := extractPositional(args)
+	if gapID == "" {
+		return errors.New("fix requires <gap_id>")
+	}
+	if err := fs.Parse(rest); err != nil {
 		return err
 	}
-	cfg, err := probes.LoadConfig(repo)
-	if err != nil {
-		return err
-	}
-	pol, err := policy.Resolve(mode, cfg.Mode, cfg.Allowlist, cfg.MaxConcurrency, cfg.TimeoutSeconds)
-	if err != nil {
-		return err
-	}
-	if phase > 0 {
-		if err := pol.CheckBatchDispatch(); err != nil {
-			return err
-		}
-	}
-	st, err := store.OpenSqlite(dbPath)
+	st, err := store.Open(dbPath)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	res, err := dispatch.Run(context.Background(), dispatch.Options{
-		RepoPath: repo, GapKey: gapKey, AgentCommand: cfg.AgentCommand, Policy: pol, Store: st,
-		Emit: func(ev model.ProbeEvent) { fmt.Printf("[%s] %s\n", ev.Type, ev.Message) },
+
+	res, err := remediate.Run(context.Background(), remediate.Options{
+		RepoPath: repoPath, GapID: gapID, Store: st,
 	})
 	if err != nil {
 		return err
@@ -363,79 +183,305 @@ func cmdDispatch(args []string) error {
 	return nil
 }
 
-func cmdExport(args []string) error {
-	if len(args) < 1 || args[0] != "grafana" {
-		return errors.New("export requires subcommand: grafana")
-	}
-	fs := flag.NewFlagSet("export grafana", flag.ContinueOnError)
-	var inFile, outDir, dbPath string
-	fs.StringVar(&inFile, "in", "", "Input blueprint.json (default: latest from workspace DB)")
-	fs.StringVar(&outDir, "out", "./grafana", "Output directory for Grafana Canvas JSON files")
-	fs.StringVar(&dbPath, "db", ".o11y-blueprint/workspace.db", "SQLite workspace DB path")
-	if err := fs.Parse(args[1:]); err != nil {
+func cmdVerify(args []string) error {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	var all bool
+	var prom multiFlag
+	var k8sDump, promURL, target, method, dbPath string
+	fs.BoolVar(&all, "all", false, "Verify all tracked gaps")
+	fs.Var(&prom, "prom-targets", "Prometheus targets JSON snapshot (repeatable)")
+	fs.StringVar(&k8sDump, "k8s-dump", "", "Kubernetes List JSON snapshot")
+	fs.StringVar(&promURL, "prom-url", "", "Read-only Prometheus base URL")
+	fs.StringVar(&target, "target", "", "Explicit read-only HTTP/TLS target URL")
+	fs.StringVar(&method, "method", "auto", "Validation method: auto | http-probe | tls-check")
+	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
+
+	gapID, rest := extractPositional(args)
+	if err := fs.Parse(rest); err != nil {
 		return err
 	}
-	var bp *model.Blueprint
-	if inFile != "" {
-		b, err := os.ReadFile(inFile)
-		if err != nil {
-			return err
-		}
-		var parsed model.Blueprint
-		if err := json.Unmarshal(b, &parsed); err != nil {
-			return err
-		}
-		bp = &parsed
-	} else {
-		st, err := store.OpenSqlite(dbPath)
-		if err != nil {
-			return err
-		}
-		defer st.Close()
-		bp, err = st.LatestBlueprint(context.Background())
-		if err != nil || bp == nil {
-			return errors.New("no blueprint found; pass --in blueprint.json or run workspace ingest")
-		}
+	if !all && gapID == "" {
+		return errors.New("verify requires <gap_id> or --all")
 	}
-	files, err := export.WriteGrafana(outDir, bp)
+
+	ctx := context.Background()
+	st, err := store.Open(dbPath)
 	if err != nil {
 		return err
 	}
-	for _, f := range files {
-		fmt.Println(f)
+	defer st.Close()
+
+	if k8sDump == "" {
+		k8sDump, _ = st.GetMeta(ctx, "k8s_dump")
+	}
+	if len(prom) == 0 {
+		if raw, _ := st.GetMeta(ctx, "prom_targets"); raw != "" {
+			var saved []string
+			if json.Unmarshal([]byte(raw), &saved) == nil {
+				prom = saved
+			}
+		}
+	}
+
+	res, err := verify.Run(ctx, verify.Options{
+		Store: st, GapID: gapID, All: all, K8sDump: k8sDump,
+		PromTargets: prom, PromURL: promURL, LiveTarget: target, Method: method,
+	})
+	if err != nil {
+		return err
+	}
+
+	bp, _ := st.LoadBlueprint(ctx)
+	sc := scorer.Calculate(bp)
+	_ = st.SaveSnapshot(ctx, sc)
+
+	fmt.Printf("Verified %d check(s): %d resolved, %d failed\n", res.Checked, len(res.Resolved), len(res.Failed))
+	fmt.Printf("Validated Score: Overall %d%% | App %d%% | Infra %d%% | Network %d%%\n",
+		sc.Overall, sc.App, sc.Infra, sc.Network)
+	return nil
+}
+
+func cmdScore(args []string) error {
+	fs := flag.NewFlagSet("score", flag.ContinueOnError)
+	var dbPath string
+	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	bp, err := st.LoadBlueprint(context.Background())
+	if err != nil {
+		return err
+	}
+	sc := scorer.Calculate(bp)
+	fmt.Printf("Project: %s\n", bp.Project)
+	fmt.Printf("Validated Score: Overall %d%% | App %d%% | Infra %d%% | Network %d%%\n",
+		sc.Overall, sc.App, sc.Infra, sc.Network)
+	fmt.Printf("Checks: %d resolved / %d total (%d implemented awaiting runtime proof, %d needs_human)\n",
+		sc.ResolvedChecks, sc.TotalChecks, sc.ImplementedChecks, sc.NeedsHumanGaps)
+	fmt.Println("\nOpen gaps:")
+	for _, g := range bp.Gaps {
+		if g.Status == "resolved" {
+			continue
+		}
+		fmt.Printf("  [%s] (%s) %s — %s\n", g.Status, g.Severity, g.ID, g.Title)
 	}
 	return nil
+}
+
+func cmdExport(args []string) error {
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	var htmlPath, mdPath, dbPath string
+	fs.StringVar(&htmlPath, "html", "", "Output path for self-contained offline HTML")
+	fs.StringVar(&mdPath, "md", "", "Output path for plain-English Markdown overview ('-' prints to stdout)")
+	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if htmlPath == "" && mdPath == "" {
+		return errors.New("export requires --html <path> and/or --md <path>")
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	bp, err := st.LoadBlueprint(ctx)
+	if err != nil {
+		return err
+	}
+	bp.Score = scorer.Calculate(bp)
+	snapshots, err := st.Snapshots(ctx, 20)
+	if err != nil {
+		snapshots = []model.Snapshot{}
+	}
+
+	if htmlPath != "" {
+		if err := exportHTML(htmlPath, bp, snapshots); err != nil {
+			return err
+		}
+		fmt.Printf("Wrote offline HTML export to %s\n", htmlPath)
+	}
+	if mdPath != "" {
+		md := renderMarkdown(bp)
+		if mdPath == "-" {
+			fmt.Print(md)
+		} else {
+			if err := writeFileMkdirAll(mdPath, []byte(md)); err != nil {
+				return err
+			}
+			fmt.Printf("Wrote Markdown overview to %s\n", mdPath)
+		}
+	}
+	return nil
+}
+
+// exportHTML injects the blueprint as window.__BLUEPRINT_DATA__ into the embedded
+// single-file UI so the result works fully offline, in read-only mode.
+func exportHTML(path string, bp *model.Blueprint, snapshots []model.Snapshot) error {
+	data, err := json.Marshal(map[string]any{
+		"blueprint": bp,
+		"readonly":  true,
+		"snapshots": snapshots,
+	})
+	if err != nil {
+		return err
+	}
+	// Neutralize any </script> inside JSON string values so the injection
+	// cannot break out of the script tag.
+	safe := strings.ReplaceAll(string(data), "</script>", `<\/script>`)
+	script := "<script>window.__BLUEPRINT_DATA__ = " + safe + ";</script>\n"
+
+	html := ui.IndexHTML
+	idx := strings.Index(html, "</head>")
+	if idx == -1 {
+		return errors.New("embedded ui index.html has no </head> tag")
+	}
+	html = html[:idx] + script + html[idx:]
+	return writeFileMkdirAll(path, []byte(html))
+}
+
+func writeFileMkdirAll(path string, data []byte) error {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("mkdir %s: %w", dir, err)
+		}
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+// renderMarkdown builds a plain-English overview of the blueprint.
+func renderMarkdown(bp *model.Blueprint) string {
+	var b strings.Builder
+	sc := bp.Score
+
+	fmt.Fprintf(&b, "# Observability Overview: %s\n\n", bp.Project)
+
+	b.WriteString("## Validated Score\n\n")
+	fmt.Fprintf(&b, "- Overall: %d%%\n", sc.Overall)
+	fmt.Fprintf(&b, "- App: %d%%\n", sc.App)
+	fmt.Fprintf(&b, "- Infra: %d%%\n", sc.Infra)
+	fmt.Fprintf(&b, "- Network: %d%%\n", sc.Network)
+	fmt.Fprintf(&b, "- Resolved: %d/%d checks\n", sc.ResolvedChecks, sc.TotalChecks)
+	fmt.Fprintf(&b, "- Configured (implemented, awaiting runtime proof): %d\n", sc.ImplementedChecks)
+	fmt.Fprintf(&b, "- Open: %d\n\n", sc.OpenGaps)
+
+	b.WriteString("## System Inventory\n\n")
+	writeNodeSection(&b, "App Services", bp.Nodes, "app")
+	writeNodeSection(&b, "Infra Workloads & Hosts", bp.Nodes, "infra")
+	writeNodeSection(&b, "Network Resources", bp.Nodes, "network")
+
+	b.WriteString("### OTel Collectors\n\n")
+	collectors := bp.OTelCollectors
+	if len(collectors) == 0 {
+		for _, n := range bp.Nodes {
+			if n.RuntimeType == "collector" {
+				collectors = append(collectors, n.Label)
+			}
+		}
+	}
+	if len(collectors) == 0 {
+		b.WriteString("- None discovered\n")
+	} else {
+		for _, c := range collectors {
+			fmt.Fprintf(&b, "- %s\n", c)
+		}
+	}
+	b.WriteString("\n")
+
+	b.WriteString("## User Journeys\n\n")
+	if len(bp.Journeys) == 0 {
+		b.WriteString("- None discovered\n")
+	}
+	for _, j := range bp.Journeys {
+		fmt.Fprintf(&b, "- %s: %s\n", j.Name, strings.Join(j.Steps, " -> "))
+	}
+	b.WriteString("\n")
+
+	b.WriteString("## Top 10 Open Gaps\n\n")
+	open := make([]model.Gap, 0, len(bp.Gaps))
+	for _, g := range bp.Gaps {
+		if g.Status != model.StatusResolved {
+			open = append(open, g)
+		}
+	}
+	if len(open) == 0 {
+		b.WriteString("No open gaps.\n")
+	} else {
+		b.WriteString("| Priority | Layer | Title | Target | Status |\n")
+		b.WriteString("|---|---|---|---|---|\n")
+		for i, g := range open {
+			if i >= 10 {
+				break
+			}
+			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", g.Priority, g.Layer, g.Title, g.TargetID, g.Status)
+		}
+	}
+	return b.String()
+}
+
+func writeNodeSection(b *strings.Builder, title string, nodes []model.Node, layer string) {
+	fmt.Fprintf(b, "### %s\n\n", title)
+	count := 0
+	for _, n := range nodes {
+		if n.Layer != layer {
+			continue
+		}
+		count++
+		fmt.Fprintf(b, "- %s (`%s`)", n.Label, n.ID)
+		var meta []string
+		if n.Kind != "" {
+			meta = append(meta, n.Kind)
+		}
+		if n.Platform != "" {
+			meta = append(meta, n.Platform)
+		}
+		if len(meta) > 0 {
+			fmt.Fprintf(b, " — %s", strings.Join(meta, ", "))
+		}
+		b.WriteString("\n")
+	}
+	if count == 0 {
+		b.WriteString("- None discovered\n")
+	}
+	b.WriteString("\n")
 }
 
 func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	var port int
-	var host, dbPath, mode, repo string
+	var host, dbPath string
+	var readOnly bool
 	fs.IntVar(&port, "port", 4173, "HTTP port")
-	fs.StringVar(&host, "host", "127.0.0.1", "Bind host (default loopback)")
-	fs.StringVar(&dbPath, "db", ".o11y-blueprint/workspace.db", "SQLite workspace DB path")
-	fs.StringVar(&mode, "mode", "", "Policy mode: strict | assisted | yolo")
-	fs.StringVar(&repo, "repo", ".", "Repository path for config & dispatch")
+	fs.StringVar(&host, "host", "127.0.0.1", "Bind host")
+	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
+	fs.BoolVar(&readOnly, "readonly", false, "Run server in team-safe read-only mode")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg, _ := probes.LoadConfig(repo)
-	pol, err := policy.Resolve(mode, cfg.Mode, cfg.Allowlist, cfg.MaxConcurrency, cfg.TimeoutSeconds)
-	if err != nil {
-		return err
-	}
-	st, err := store.OpenSqlite(dbPath)
+	st, err := store.Open(dbPath)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	srv := server.New(st, pol, repo, cfg.AgentCommand)
+	repoPath, _ := st.GetMeta(context.Background(), "repo_path")
+	srv := server.New(st, repoPath)
+	if readOnly {
+		srv.ReadOnly = true
+	}
 	addr := fmt.Sprintf("%s:%d", host, port)
-	fmt.Printf("o11y-blueprint server listening on http://%s (mode=%s, db=%s)\n", addr, pol.Mode, dbPath)
+	fmt.Printf("o11y-blueprint v1 UI listening on http://%s (db=%s)\n", addr, dbPath)
 	return http.ListenAndServe(addr, srv.Handler())
 }
 
-// extractPositional separates the first non-flag argument from flags (even when flags come after it).
 func extractPositional(args []string) (string, []string) {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		return args[0], args[1:]

@@ -4,394 +4,535 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bismigel/o11y-blueprint/internal/model"
+	"github.com/bismigel/o11y-blueprint/internal/probes"
 )
 
-// Link builds cross-layer arcs (app->runs_on->infra, infra->runs_on->host,
-// app_edge->routes_via->network, infra->exposed_by->network) into bp.Graph.Arcs.
-func Link(bp *model.Blueprint) {
-	if bp == nil || bp.Layers == nil {
-		return
-	}
-	byID := map[string]*model.Node{}
-	for _, layerName := range []string{"app", "infra", "network"} {
-		layer := bp.Layers[layerName]
-		if layer == nil {
-			continue
-		}
-		for _, n := range layer.Nodes {
-			byID[n.ID] = n
-		}
-	}
+// Build fuses the 3 parallel layer probes via a canonical service linker,
+// builds User Journeys with backing Infra and Network hops (falling back to
+// Infra host-to-host flows when journeys are absent), and detects all gaps.
+func Build(raw *probes.RawDiscovery) *model.Blueprint {
+	now := time.Now().UTC().Format(time.RFC3339)
 
-	var arcs []model.Arc
-	seen := map[string]bool{}
-	addArc := func(from, to, rel, layer, edgeID string, ev map[string]string) {
-		if from == "" || to == "" || from == to {
-			return
-		}
-		if byID[from] == nil || byID[to] == nil {
-			return
-		}
-		id := fmt.Sprintf("arc:%s:%s:%s:%s", from, to, rel, edgeID)
-		if seen[id] {
-			return
-		}
-		seen[id] = true
-		arcs = append(arcs, model.Arc{
-			ID:           id,
-			From:         from,
-			To:           to,
-			RelationType: rel,
-			Layer:        layer,
-			EdgeID:       edgeID,
-			Evidence:     ev,
-		})
-	}
-
-	netNodes := []*model.Node{}
-	if nl := bp.Layers["network"]; nl != nil {
-		netNodes = nl.Nodes
-	}
-
-	// Infer network_via on app edges if not already populated.
-	if al := bp.Layers["app"]; al != nil {
-		for _, e := range al.Edges {
-			if len(e.NetworkVia) == 0 {
-				target := byID[e.To]
-				for _, nn := range netNodes {
-					if nn.Kind == "service" && target != nil && matchesNode(nn, target) {
-						e.NetworkVia = append(e.NetworkVia, nn.ID)
-					}
-				}
-			}
+	// Index infra nodes and apply Pod.spec.nodeName placements -> host runs_on.
+	infraNodes := append([]model.Node(nil), raw.InfraNodes...)
+	hostByName := map[string]string{}
+	for _, n := range infraNodes {
+		if n.RuntimeType == "host" {
+			hostByName[n.Service] = n.ID
+			hostByName[strings.ToLower(n.Label)] = n.ID
 		}
 	}
-
-	// Layer edges -> arcs
-	for _, layerName := range []string{"app", "infra", "network"} {
-		layer := bp.Layers[layerName]
-		if layer == nil {
-			continue
+	for i := range infraNodes {
+		n := &infraNodes[i]
+		var hosts []string
+		if n.HostPlacement != "" {
+			hosts = append(hosts, n.HostPlacement)
 		}
-		for _, e := range layer.Edges {
-			if e.Relation == "policy_support" {
+		for _, p := range raw.Placements {
+			nsOK := p.Namespace == "" || n.Namespace == "" || p.Namespace == n.Namespace
+			if !nsOK {
 				continue
 			}
-			rel := e.Relation
-			if rel == "" {
-				switch layerName {
-				case "app":
-					rel = "calls"
-				case "network":
-					rel = "routes_to"
-				default:
-					rel = "depends_on"
-				}
-			}
-			addArc(e.From, e.To, rel, layerName, e.ID, e.Evidence)
-			if layerName == "app" {
-				for _, via := range e.NetworkVia {
-					addArc(e.From, via, "routes_via", "app", e.ID, e.Evidence)
-				}
+			cnpgMatch := p.OwnerKind == "cluster" && n.RuntimeType == "datastore" &&
+				(strings.Contains(p.OwnerName, "pg") || strings.Contains(p.OwnerName, "postgres")) &&
+				(strings.Contains(n.Service, "pg") || strings.Contains(n.Service, "postgres"))
+			if (p.OwnerKind == n.Kind && p.OwnerName == n.Service) || cnpgMatch {
+				hosts = appendUnique(hosts, p.NodeName)
 			}
 		}
-	}
-
-	// app -> runs_on -> infra and infra -> runs_on -> host
-	if al := bp.Layers["app"]; al != nil {
-		for _, n := range al.Nodes {
-			for _, t := range n.RunsOn {
-				addArc(n.ID, t, "runs_on", "app", "", nil)
-			}
-		}
-	}
-	if il := bp.Layers["infra"]; il != nil {
-		for _, n := range il.Nodes {
-			for _, t := range n.RunsOn {
-				addArc(n.ID, t, "runs_on", "infra", "", nil)
-			}
-			// infra -> exposed_by -> network
-			for _, nn := range netNodes {
-				if (nn.Kind == "service" && matchesNode(nn, n)) || (nn.Kind == "ingress" && hasBackend(nn, n)) {
-					addArc(n.ID, nn.ID, "exposed_by", "infra", "", nil)
+		if len(hosts) > 0 {
+			sort.Strings(hosts)
+			n.HostPlacement = strings.Join(hosts, ", ")
+			for _, h := range hosts {
+				if hid, ok := hostByName[probes.Slug(h)]; ok {
+					n.RunsOn = appendUnique(n.RunsOn, hid)
+				} else if hid, ok := hostByName[strings.ToLower(h)]; ok {
+					n.RunsOn = appendUnique(n.RunsOn, hid)
 				}
 			}
 		}
 	}
 
-	sort.Slice(arcs, func(i, j int) bool { return arcs[i].ID < arcs[j].ID })
-	bp.Graph = model.GraphData{Arcs: arcs}
-}
-
-// Analyze computes blast_radius, upstream_journeys, spof, and blind_paths.
-func Analyze(bp *model.Blueprint) {
-	if bp == nil || bp.Layers == nil {
-		return
-	}
-	nodeLayer := map[string]string{}
-	byID := map[string]*model.Node{}
-	for _, layerName := range []string{"app", "infra", "network"} {
-		layer := bp.Layers[layerName]
-		if layer == nil {
-			continue
-		}
-		for _, n := range layer.Nodes {
-			nodeLayer[n.ID] = layerName
-			byID[n.ID] = n
-		}
-	}
-
-	adj := map[string][]model.Arc{}
-	rev := map[string][]string{}
-	for _, a := range bp.Graph.Arcs {
-		adj[a.From] = append(adj[a.From], a)
-		rev[a.To] = append(rev[a.To], a.From)
-	}
-
-	// Build journey reachability.
-	journeys := bp.Journeys
-	if len(journeys) == 0 {
-		// Synthesize virtual journeys from app entrypoints (nodes with no incoming app calls)
-		// so blast_radius and blind_paths still work on raw scans.
-		if al := bp.Layers["app"]; al != nil {
-			hasInApp := map[string]bool{}
-			for _, e := range al.Edges {
-				hasInApp[e.To] = true
-			}
-			for _, n := range al.Nodes {
-				if !hasInApp[n.ID] {
-					journeys = append(journeys, model.Journey{ID: "entry-" + n.ID, Name: n.Label, Tier: 1, Steps: []string{n.ID}})
-				}
-			}
-		}
-	}
-
-	journeyReach := map[string]map[string]bool{}
-	for _, j := range journeys {
-		seen := map[string]bool{}
-		stack := append([]string(nil), j.Steps...)
-		for len(stack) > 0 {
-			cur := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if seen[cur] || byID[cur] == nil {
+	// Link App -> Infra (canonical service name, label, container image, or primary app deployment match).
+	appNodes := append([]model.Node(nil), raw.AppNodes...)
+	appByID := map[string]*model.Node{}
+	projSlug := probes.Slug(raw.Project)
+	for i := range appNodes {
+		appByID[appNodes[i].ID] = &appNodes[i]
+		for _, in := range infraNodes {
+			if in.RuntimeType == "host" || in.RuntimeType == "external" {
 				continue
 			}
-			seen[cur] = true
-			for _, a := range adj[cur] {
-				stack = append(stack, a.To)
-			}
-		}
-		journeyReach[j.ID] = seen
-	}
-
-	// Index active gaps by target.
-	gapsByTarget := map[string][]model.Gap{}
-	for _, g := range bp.Gaps {
-		if g.Dismissed || g.Verified {
-			continue
-		}
-		gapsByTarget[g.TargetID] = append(gapsByTarget[g.TargetID], g)
-	}
-
-	metrics := &model.GraphMetrics{
-		Nodes:      map[string]model.NodeMetrics{},
-		SPOFs:      []string{},
-		BlindPaths: []model.BlindPath{},
-	}
-
-	for id, layerName := range nodeLayer {
-		// Upstream nodes via reverse BFS.
-		anc := map[string]bool{}
-		stack := append([]string(nil), rev[id]...)
-		for len(stack) > 0 {
-			cur := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if anc[cur] || cur == id {
-				continue
-			}
-			anc[cur] = true
-			for _, p := range rev[cur] {
-				stack = append(stack, p)
-			}
-		}
-		upNodes := make([]string, 0, len(anc))
-		for u := range anc {
-			upNodes = append(upNodes, u)
-		}
-		sort.Strings(upNodes)
-
-		var upJourneys []string
-		for _, j := range journeys {
-			if journeyReach[j.ID][id] {
-				upJourneys = append(upJourneys, j.ID)
-			}
-		}
-		sort.Strings(upJourneys)
-
-		// Direct fan-in count.
-		fanInSet := map[string]bool{}
-		for _, p := range rev[id] {
-			fanInSet[p] = true
-		}
-
-		// SPOF: shared infra or network node with >= 2 upstream journeys (or >= 2 upstream app callers)
-		// AND at least one critical gap on itself or an attached edge.
-		isSPOF := false
-		if layerName == "infra" || layerName == "network" {
-			shared := len(upJourneys) >= 2 || len(fanInSet) >= 2
-			hasCrit := false
-			for _, g := range gapsByTarget[id] {
-				if g.Severity == "critical" {
-					hasCrit = true
-					break
-				}
-			}
-			if !hasCrit {
-				// Also check attached network/app edges targeting or leaving this node.
-				for _, a := range bp.Graph.Arcs {
-					if a.EdgeID != "" && (a.From == id || a.To == id) {
-						for _, g := range gapsByTarget[a.EdgeID] {
-							if g.Severity == "critical" {
-								hasCrit = true
-								break
-							}
-						}
-					}
-					if hasCrit {
+			imgMatch := false
+			if in.Identity != nil {
+				for _, img := range in.Identity.Images {
+					low := strings.ToLower(img)
+					if strings.Contains(low, appNodes[i].Service+"-app") || strings.Contains(low, "/"+appNodes[i].Service+":") || strings.Contains(low, "/"+appNodes[i].Service+"@") {
+						imgMatch = true
 						break
 					}
 				}
 			}
-			if shared && hasCrit {
-				isSPOF = true
-				metrics.SPOFs = append(metrics.SPOFs, id)
+			primaryAppFallback := appNodes[i].Service == projSlug && in.Service == "app"
+			if !primaryAppFallback && appNodes[i].Service == "app" && (in.Service == "app" || in.Service == "backend" || in.Service == projSlug) &&
+				in.RuntimeType != "datastore" && in.RuntimeType != "collector" && in.RuntimeType != "host" && in.RuntimeType != "external" {
+				primaryAppFallback = true
 			}
-		}
-
-		blast := len(upNodes) + len(upJourneys)
-		if blast == 0 {
-			blast = 1
-		}
-		metrics.Nodes[id] = model.NodeMetrics{
-			BlastRadius:      blast,
-			DirectFanIn:      len(fanInSet),
-			UpstreamJourneys: upJourneys,
-			UpstreamNodes:    upNodes,
-			SPOF:             isSPOF,
-		}
-	}
-	sort.Strings(metrics.SPOFs)
-
-	// Bounded blind paths: paths from each journey entrypoint with >= 2 consecutive observability breaks.
-	nodeHasBreak := func(id string) (model.BlindPathBreak, bool) {
-		gs := gapsByTarget[id]
-		if len(gs) == 0 {
-			return model.BlindPathBreak{}, false
-		}
-		best := gs[0]
-		for _, g := range gs[1:] {
-			if sevRank(g.Severity) > sevRank(best.Severity) {
-				best = g
+			if in.Service == appNodes[i].Service || imgMatch || primaryAppFallback || (in.Identity != nil && (in.Identity.Labels["app"] == appNodes[i].Service || in.Identity.Labels["app.kubernetes.io/name"] == appNodes[i].Service)) {
+				appNodes[i].RunsOn = appendUnique(appNodes[i].RunsOn, in.ID)
 			}
-		}
-		return model.BlindPathBreak{TargetID: id, RuleID: best.RuleID, Title: best.Title}, true
-	}
-
-	for _, j := range journeys {
-		if len(j.Steps) == 0 {
-			continue
-		}
-		start := j.Steps[0]
-		if byID[start] == nil {
-			continue
-		}
-		var found *model.BlindPath
-		var dfs func(cur string, path []string, breaks []model.BlindPathBreak, consec int, visited map[string]bool)
-		dfs = func(cur string, path []string, breaks []model.BlindPathBreak, consec int, visited map[string]bool) {
-			if found != nil || len(path) > 6 {
-				return
-			}
-			b, hasB := nodeHasBreak(cur)
-			nextBreaks := breaks
-			nextConsec := 0
-			if hasB {
-				nextBreaks = append(append([]model.BlindPathBreak(nil), breaks...), b)
-				nextConsec = consec + 1
-			}
-			if nextConsec >= 2 && len(path) >= 2 {
-				found = &model.BlindPath{
-					JourneyID: j.ID,
-					Nodes:     append([]string(nil), path...),
-					Breaks:    nextBreaks,
-				}
-				return
-			}
-			for _, a := range adj[cur] {
-				if visited[a.To] {
-					continue
-				}
-				visited[a.To] = true
-				dfs(a.To, append(path, a.To), nextBreaks, nextConsec, visited)
-				delete(visited, a.To)
-				if found != nil {
-					return
-				}
-			}
-		}
-		vis := map[string]bool{start: true}
-		dfs(start, []string{start}, nil, 0, vis)
-		if found != nil {
-			metrics.BlindPaths = append(metrics.BlindPaths, *found)
 		}
 	}
 
-	bp.GraphMetrics = metrics
+	// Index infra by canonical name for resolving app outbound calls.
+	infraByName := map[string]model.Node{}
+	for _, n := range infraNodes {
+		infraByName[n.ID] = n
+		infraByName[n.Service] = n
+		isPg := n.RuntimeType == "datastore" && (strings.Contains(n.Service, "pg") || strings.Contains(n.Service, "postgres"))
+		isRedis := strings.Contains(n.Service, "redis") || strings.Contains(n.Service, "valkey") || n.Service == "cache"
+		for _, p := range n.Ports {
+			if p == 6379 {
+				isRedis = true
+			}
+		}
+		if n.RuntimeType == "datastore" && n.Identity != nil {
+			for _, img := range n.Identity.Images {
+				low := strings.ToLower(img)
+				if strings.Contains(low, "postgres") {
+					isPg = true
+				}
+				if strings.Contains(low, "redis") || strings.Contains(low, "valkey") {
+					isRedis = true
+				}
+			}
+		}
+		if isPg {
+			if _, ok := infraByName["postgres"]; !ok {
+				infraByName["postgres"] = n
+			}
+		}
+		if isRedis {
+			if _, ok := infraByName["redis"]; !ok {
+				infraByName["redis"] = n
+			}
+			if _, ok := infraByName["redis-queue"]; !ok {
+				infraByName["redis-queue"] = n
+			}
+		}
+	}
+
+	// Build edges across all 3 layers.
+	var edges []model.Edge
+	edgeSeen := map[string]bool{}
+	addEdge := func(e model.Edge) {
+		if e.From == "" || e.To == "" || e.From == e.To || edgeSeen[e.ID] {
+			return
+		}
+		edgeSeen[e.ID] = true
+		edges = append(edges, e)
+	}
+
+	// App calls (from static code + K8s Deployment env service links).
+	allCalls := append(append([]probes.AppCall(nil), raw.AppCalls...), raw.InfraEnvCalls...)
+	for _, c := range allCalls {
+		fromID := c.From
+		if _, ok := appByID[fromID]; !ok {
+			if in, ok := infraByName[fromID]; ok {
+				fromID = in.ID
+			} else {
+				continue
+			}
+		}
+		targetID := ""
+		if t, ok := appByID[probes.Slug(c.Dest)]; ok {
+			targetID = t.ID
+		} else if t, ok := infraByName[probes.Slug(c.Dest)]; ok {
+			targetID = t.ID
+		} else {
+			extID := fmt.Sprintf("infra-%s-%s", c.Protocol, probes.Slug(c.Dest))
+			if _, ok := infraByName[extID]; !ok {
+				ext := model.Node{
+					ID: extID, Layer: "infra", Label: c.Dest, Service: probes.Slug(c.Dest),
+					Kind: c.Protocol, Platform: "external", RuntimeType: "external",
+					Obs: model.Observability{Evidence: map[string]string{}},
+				}
+				infraNodes = append(infraNodes, ext)
+				infraByName[extID] = ext
+			}
+			targetID = extID
+		}
+		addEdge(model.Edge{
+			ID: fmt.Sprintf("edge-%s-%s-%s", probes.Slug(fromID), probes.Slug(targetID), probes.Slug(c.Protocol)),
+			Layer: "app", From: fromID, To: targetID, Protocol: c.Protocol, Relation: "calls",
+			TLS: c.TLS, TracePropagated: c.TracePropagated, TargetURL: c.TargetURL, Evidence: c.Evidence,
+			Obs: model.Observability{Evidence: map[string]string{}},
+		})
+	}
+
+	// App -> Infra and Infra -> Host runs_on edges
+	for _, a := range appNodes {
+		for _, target := range a.RunsOn {
+			addEdge(model.Edge{
+				ID: fmt.Sprintf("edge-%s-%s-runs-on", probes.Slug(a.ID), probes.Slug(target)),
+				Layer: "infra", From: a.ID, To: target, Protocol: "runs_on", Relation: "runs_on",
+				Obs: model.Observability{Evidence: map[string]string{}},
+			})
+		}
+	}
+	for _, in := range infraNodes {
+		for _, target := range in.RunsOn {
+			addEdge(model.Edge{
+				ID: fmt.Sprintf("edge-%s-%s-runs-on", probes.Slug(in.ID), probes.Slug(target)),
+				Layer: "infra", From: in.ID, To: target, Protocol: "runs_on", Relation: "runs_on",
+				Obs: model.Observability{Evidence: map[string]string{}},
+			})
+		}
+	}
+
+	// Network edges
+	for _, ne := range raw.NetworkEdges {
+		addEdge(ne)
+	}
+
+	// Build User Journeys (from deep-pi or deterministically from entrypoints / app call graph).
+	journeys := buildJourneys(raw, appNodes, infraNodes, raw.NetworkNodes, edges)
+
+	// Network fallback: if no journeys were discovered, add host-to-host / pod-to-pod infra flows.
+	if len(journeys) == 0 {
+		var hosts []model.Node
+		for _, n := range infraNodes {
+			if n.RuntimeType == "host" || n.RuntimeType == "workload" {
+				hosts = append(hosts, n)
+			}
+		}
+		for i := 0; i < len(hosts)-1; i++ {
+			addEdge(model.Edge{
+				ID: fmt.Sprintf("edge-flow-%s-%s", probes.Slug(hosts[i].ID), probes.Slug(hosts[i+1].ID)),
+				Layer: "network", From: hosts[i].ID, To: hosts[i+1].ID,
+				Protocol: "tcp", Relation: "host_flow", TLS: "unknown",
+				Obs: model.Observability{Evidence: map[string]string{}},
+			})
+		}
+	}
+
+	// Combine all nodes and sort deterministically.
+	nodes := make([]model.Node, 0, len(appNodes)+len(infraNodes)+len(raw.NetworkNodes))
+	nodes = append(nodes, appNodes...)
+	nodes = append(nodes, infraNodes...)
+	nodes = append(nodes, raw.NetworkNodes...)
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
+	sort.Slice(edges, func(i, j int) bool { return edges[i].ID < edges[j].ID })
+
+	// Collect detected OTel collectors/agents.
+	var otelCollectors []string
+	for _, n := range infraNodes {
+		if n.RuntimeType == "collector" {
+			otelCollectors = appendUnique(otelCollectors, n.Label)
+		}
+	}
+	sort.Strings(otelCollectors)
+
+	// Detect observability gaps across App, Infra, and Network (with Priority & Quick Wins).
+	gaps := detectGaps(nodes, edges, journeys, now)
+
+	return &model.Blueprint{
+		Project:        raw.Project,
+		RepoPath:       raw.RepoPath,
+		GeneratedAt:    now,
+		OTelCollectors: otelCollectors,
+		Journeys:       journeys,
+		Nodes:          nodes,
+		Edges:          edges,
+		Gaps:           gaps,
+	}
 }
 
-func matchesNode(netNode, target *model.Node) bool {
-	if netNode.Identity != nil && target.Identity != nil {
-		if netNode.Identity.Namespace != "" && target.Identity.Namespace != "" && netNode.Identity.Namespace != target.Identity.Namespace {
-			return false
+func buildJourneys(
+	raw *probes.RawDiscovery,
+	appNodes, infraNodes, netNodes []model.Node,
+	edges []model.Edge,
+) []model.Journey {
+	adjApp := map[string][]model.Edge{}
+	for _, e := range edges {
+		if e.Layer == "app" {
+			adjApp[e.From] = append(adjApp[e.From], e)
 		}
-		if len(netNode.Identity.Selectors) > 0 && len(target.Identity.Labels) > 0 {
-			allMatch := true
-			for k, v := range netNode.Identity.Selectors {
-				if target.Identity.Labels[k] != v {
-					allMatch = false
+	}
+
+	// Map service -> backing infra (workloads + hosts) and network services/ingresses.
+	infraByID := map[string]model.Node{}
+	for _, n := range infraNodes {
+		infraByID[n.ID] = n
+	}
+	backingFor := func(serviceID string) []string {
+		var out []string
+		for _, a := range appNodes {
+			if a.ID == serviceID {
+				for _, wid := range a.RunsOn {
+					out = appendUnique(out, wid)
+					if w, ok := infraByID[wid]; ok {
+						for _, hid := range w.RunsOn {
+							out = appendUnique(out, hid)
+						}
+					}
+				}
+			}
+		}
+		if len(out) == 0 {
+			if _, ok := infraByID[serviceID]; ok {
+				out = append(out, serviceID)
+			}
+		}
+		return out
+	}
+	netFor := func(serviceID string) []string {
+		var out []string
+		for _, nn := range netNodes {
+			if nn.Service == serviceID || (nn.Identity != nil && contains(nn.Identity.Backends, serviceID)) {
+				out = appendUnique(out, nn.ID)
+			}
+		}
+		return out
+	}
+
+	// Use deep-pi journeys if present; otherwise derive from root app services with outgoing calls.
+	var seeds []model.Journey
+	if len(raw.DeepJourneys) > 0 {
+		seeds = raw.DeepJourneys
+	} else {
+		hasIncoming := map[string]bool{}
+		for _, e := range edges {
+			if e.Layer == "app" {
+				hasIncoming[e.To] = true
+			}
+		}
+		epBySvc := map[string]string{}
+		for _, ep := range raw.Entrypoints {
+			if epBySvc[ep.Service] == "" {
+				epBySvc[ep.Service] = ep.Route
+			}
+		}
+		for _, a := range appNodes {
+			if !hasIncoming[a.ID] || epBySvc[a.ID] != "" {
+				// BFS downstream steps from this entrypoint.
+				var steps []string
+				seen := map[string]bool{}
+				queue := []string{a.ID}
+				for len(queue) > 0 && len(steps) < 8 {
+					cur := queue[0]
+					queue = queue[1:]
+					if seen[cur] {
+						continue
+					}
+					seen[cur] = true
+					steps = append(steps, cur)
+					for _, e := range adjApp[cur] {
+						if !seen[e.To] {
+							queue = append(queue, e.To)
+						}
+					}
+				}
+				if len(steps) >= 2 {
+					name := strings.ReplaceAll(a.Label, "-", " ")
+					if epBySvc[a.ID] != "" {
+						name = epBySvc[a.ID] + " (" + a.Label + ")"
+					}
+					seeds = append(seeds, model.Journey{
+						ID:         "journey-" + a.ID,
+						Name:       name,
+						Entrypoint: epBySvc[a.ID],
+						Steps:      steps,
+					})
+				}
+			}
+		}
+	}
+
+	// Populate concrete Hops for each journey.
+	var out []model.Journey
+	seenJ := map[string]bool{}
+	for _, j := range seeds {
+		if seenJ[j.ID] {
+			continue
+		}
+		seenJ[j.ID] = true
+		var hops []model.Hop
+		idx := 1
+		// Prepend Ingress -> Entrypoint network hop if present.
+		if len(j.Steps) > 0 {
+			for _, ne := range edges {
+				if ne.Layer == "network" && ne.Relation == "routes_to" {
+					if strings.HasSuffix(ne.To, "-"+j.Steps[0]) {
+						hops = append(hops, model.Hop{
+							Index: idx, From: ne.From, To: ne.To, Layer: "network",
+							Protocol: ne.Protocol, Kind: "ingress", TLS: ne.TLS, Evidence: ne.Evidence,
+						})
+						idx++
+					}
+				}
+			}
+		}
+		for i := 0; i < len(j.Steps)-1; i++ {
+			from, to := j.Steps[i], j.Steps[i+1]
+			proto, tls, tp, ev := "http", "unknown", false, ""
+			for _, e := range adjApp[from] {
+				if e.To == to {
+					proto, tls, tp, ev = e.Protocol, e.TLS, e.TracePropagated, e.Evidence
 					break
 				}
 			}
-			if allMatch {
-				return true
+			hops = append(hops, model.Hop{
+				Index: idx, From: from, To: to, Layer: "app", Protocol: proto, TLS: tls,
+				TracePropagated: tp,
+				BackingInfra:    backingFor(from),
+				NetworkHops:     netFor(to),
+				Evidence:        ev,
+			})
+			idx++
+		}
+		j.Hops = hops
+		out = append(out, j)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func detectGaps(nodes []model.Node, edges []model.Edge, journeys []model.Journey, now string) []model.Gap {
+	journeyForNode := map[string]string{}
+	for _, j := range journeys {
+		for _, s := range j.Steps {
+			if journeyForNode[s] == "" {
+				journeyForNode[s] = j.ID
 			}
 		}
 	}
-	return strings.EqualFold(netNode.Service, target.Service)
+	hasK8s := false
+	for _, n := range nodes {
+		if n.Layer == "infra" && n.Platform == "kubernetes" {
+			hasK8s = true
+			break
+		}
+	}
+
+	isQuickWin := func(rule string) bool {
+		switch rule {
+		case "readiness_probe", "resource_limits", "otel_wiring", "log_correlation", "trace_propagation", "red_metrics":
+			return true
+		default:
+			return false
+		}
+	}
+
+	var gaps []model.Gap
+	add := func(layer, targetID, rule, sev, title, evFile, targetURL string, present bool) {
+		status := model.StatusOpen
+		if present {
+			status = model.StatusImplemented
+		}
+		prio := "P2"
+		if journeyForNode[targetID] != "" || sev == "critical" {
+			prio = "P0"
+		} else if layer == "app" || layer == "network" || sev == "high" {
+			prio = "P1"
+		}
+		gaps = append(gaps, model.Gap{
+			ID:           fmt.Sprintf("%s:%s:%s", layer, targetID, rule),
+			Layer:        layer,
+			TargetID:     targetID,
+			JourneyID:    journeyForNode[targetID],
+			RuleID:       rule,
+			Priority:     prio,
+			QuickWin:     isQuickWin(rule),
+			Severity:     sev,
+			Title:        title,
+			Status:       status,
+			EvidenceFile: evFile,
+			TargetURL:    targetURL,
+			UpdatedAt:    now,
+		})
+	}
+
+	for _, n := range nodes {
+		ev := ""
+		if len(n.SourceFiles) > 0 {
+			ev = n.SourceFiles[0]
+		}
+		switch n.Layer {
+		case "app":
+			// Skip batch/shell backup utilities from HTTP RED/tracing gap noise.
+			if n.Kind == "service" && (n.Service == "backup" || strings.Contains(n.Service, "migrate")) {
+				continue
+			}
+			add("app", n.ID, "red_metrics", "high", "Instrument RED metrics (rate, errors, duration)", ev, "", n.Obs.REDMetrics)
+			add("app", n.ID, "trace_enabled", "high", "Enable OpenTelemetry distributed tracing", ev, "", n.Obs.TraceEnabled)
+			add("app", n.ID, "log_correlation", "medium", "Emit structured logs with trace correlation", ev, "", n.Obs.LogCorrelation)
+		case "infra":
+			if n.RuntimeType == "external" || n.RuntimeType == "collector" {
+				continue
+			}
+			// Skip local-dev compose services from gap noise when K8s manifests exist.
+			if hasK8s && n.Platform == "compose" {
+				continue
+			}
+			if n.RuntimeType == "host" {
+				add("infra", n.ID, "infra_metrics", "high", "Collect host CPU, memory, and disk metrics (node_exporter)", ev, "", n.Obs.InfraMetrics)
+				continue
+			}
+			if n.Kind == "job" || n.Kind == "cronjob" {
+				add("infra", n.ID, "infra_metrics", "medium", "Monitor batch job completion & failure metrics", ev, "", n.Obs.InfraMetrics)
+				continue
+			}
+			add("infra", n.ID, "readiness_probe", "high", "Configure container readinessProbe", ev, "", n.Obs.ReadinessProbe)
+			add("infra", n.ID, "resource_limits", "medium", "Set CPU and memory resource limits", ev, "", n.Obs.ResourceLimits)
+			add("infra", n.ID, "infra_metrics", "high", "Verify container CPU/memory/restart metrics scrape", ev, "", n.Obs.InfraMetrics)
+			add("infra", n.ID, "otel_wiring", "high", "Wire OTLP endpoint or OTel auto-instrumentation annotation", ev, "", n.Obs.OTelWired)
+		}
+	}
+
+	for _, e := range edges {
+		switch e.Layer {
+		case "app":
+			add("app", e.ID, "trace_propagation", "high", "Propagate W3C traceparent across service hop", e.Evidence, e.TargetURL, e.TracePropagated)
+		case "network":
+			add("network", e.ID, "latency_metrics", "critical", "Measure network hop latency", e.Evidence, e.TargetURL, e.Obs.LatencyMetrics)
+			add("network", e.ID, "error_metrics", "critical", "Monitor network hop errors and reachability", e.Evidence, e.TargetURL, e.Obs.ErrorMetrics)
+			add("network", e.ID, "dns_visibility", "medium", "Monitor DNS resolution for network hop", e.Evidence, e.TargetURL, e.Obs.DNSVisibility)
+			if e.TLS == "yes" {
+				add("network", e.ID, "tls_visibility", "critical", "Monitor TLS certificate expiry on hop", e.Evidence, e.TargetURL, e.Obs.TLSVisibility)
+			}
+		}
+	}
+
+	sort.Slice(gaps, func(i, j int) bool {
+		if gaps[i].Priority != gaps[j].Priority {
+			return gaps[i].Priority < gaps[j].Priority
+		}
+		if gaps[i].QuickWin != gaps[j].QuickWin {
+			return gaps[i].QuickWin
+		}
+		return gaps[i].ID < gaps[j].ID
+	})
+	return gaps
 }
 
-func hasBackend(netNode, target *model.Node) bool {
-	if netNode.Identity == nil {
-		return false
+func appendUnique(slice []string, val string) []string {
+	for _, s := range slice {
+		if s == val {
+			return slice
+		}
 	}
-	for _, b := range netNode.Identity.Backends {
-		if strings.EqualFold(b, target.Service) {
+	return append(slice, val)
+}
+
+func contains(slice []string, val string) bool {
+	for _, s := range slice {
+		if s == val {
 			return true
 		}
 	}
 	return false
-}
-
-func sevRank(s string) int {
-	switch s {
-	case "critical":
-		return 4
-	case "high":
-		return 3
-	case "medium":
-		return 2
-	default:
-		return 1
-	}
 }
