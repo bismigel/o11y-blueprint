@@ -459,9 +459,11 @@ func cmdServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	var port int
 	var host, dbPath string
+	var readOnly bool
 	fs.IntVar(&port, "port", 4173, "HTTP port")
 	fs.StringVar(&host, "host", "127.0.0.1", "Bind host")
 	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
+	fs.BoolVar(&readOnly, "readonly", false, "Run server in team-safe read-only mode")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -472,6 +474,9 @@ func cmdServe(args []string) error {
 	defer st.Close()
 	repoPath, _ := st.GetMeta(context.Background(), "repo_path")
 	srv := server.New(st, repoPath)
+	if readOnly {
+		srv.ReadOnly = true
+	}
 	addr := fmt.Sprintf("%s:%d", host, port)
 	fmt.Printf("o11y-blueprint v1 UI listening on http://%s (db=%s)\n", addr, dbPath)
 	return http.ListenAndServe(addr, srv.Handler())
