@@ -121,7 +121,7 @@ func probeApp(ctx context.Context, project string, files []SourceFile) ([]model.
 		if shared, ok := svcFiles["__shared__"]; ok {
 			target := ""
 			projSlug := Slug(project)
-			// 1. Prefer service matching the project/repo name (e.g. cmd/easyshortlist).
+			// 1. Prefer service matching the project/repo name (e.g. cmd/checkout-api).
 			for _, k := range namedKeys {
 				if k == projSlug {
 					target = k

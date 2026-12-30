@@ -167,19 +167,19 @@ func TestHostFusionAndPodPlacement(t *testing.T) {
 	appDir := filepath.Join(dir, "app")
 	iacDir := filepath.Join(dir, "iac")
 	_ = os.MkdirAll(filepath.Join(appDir, "k8s"), 0o755)
-	_ = os.MkdirAll(filepath.Join(iacDir, "hosts", "sitaw-amd"), 0o755)
+	_ = os.MkdirAll(filepath.Join(iacDir, "hosts", "worker-01"), 0o755)
 
 	_ = os.WriteFile(filepath.Join(appDir, "main.go"), []byte("package main\nimport \"net/http\"\nfunc main(){ http.ListenAndServe(\":8080\", nil) }\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(appDir, "k8s", "app.yaml"), []byte("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: prod\nspec:\n  template:\n    spec:\n      containers:\n        - name: web\n          image: web:1\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(iacDir, "hosts", "sitaw-amd", "default.nix"), []byte("{\n  networking.hostName = \"sitaw-amd\";\n}\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(iacDir, "inventory.yml"), []byte("all:\n  children:\n    edge:\n      hosts:\n        gw-opnsense:\n          ansible_host: 192.168.10.1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(iacDir, "hosts", "worker-01", "default.nix"), []byte("{\n  networking.hostName = \"worker-01\";\n}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(iacDir, "inventory.yml"), []byte("all:\n  children:\n    edge:\n      hosts:\n        edge-gw:\n          ansible_host: 10.0.0.1\n"), 0o644)
 
 	dump, _ := json.Marshal(map[string]any{
 		"apiVersion": "v1", "kind": "List",
 		"items": []any{
-			map[string]any{"apiVersion": "v1", "kind": "Node", "metadata": map[string]any{"name": "sitaw-amd"}},
+			map[string]any{"apiVersion": "v1", "kind": "Node", "metadata": map[string]any{"name": "worker-01"}},
 			map[string]any{"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": map[string]any{"name": "web-abc123", "namespace": "prod", "ownerReferences": []any{map[string]any{"kind": "Deployment", "name": "web"}}}},
-			map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "web-abc123-xyz", "namespace": "prod", "ownerReferences": []any{map[string]any{"kind": "ReplicaSet", "name": "web-abc123"}}}, "spec": map[string]any{"nodeName": "sitaw-amd"}},
+			map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "web-abc123-xyz", "namespace": "prod", "ownerReferences": []any{map[string]any{"kind": "ReplicaSet", "name": "web-abc123"}}}, "spec": map[string]any{"nodeName": "worker-01"}},
 		},
 	})
 	dumpPath := filepath.Join(dir, "k8s-dump.json")
@@ -197,13 +197,13 @@ func TestHostFusionAndPodPlacement(t *testing.T) {
 	foundPlacement := false
 	foundAnsible := false
 	for _, n := range bp.Nodes {
-		if n.Label == "sitaw-amd" {
+		if n.Label == "worker-01" {
 			sitawCount++
 		}
-		if n.Label == "gw-opnsense" && n.Platform == "ansible" {
+		if n.Label == "edge-gw" && n.Platform == "ansible" {
 			foundAnsible = true
 		}
-		if n.ID == "infra-deployment-web" && n.HostPlacement == "sitaw-amd" {
+		if n.ID == "infra-deployment-web" && n.HostPlacement == "worker-01" {
 			foundPlacement = true
 		}
 	}

@@ -13,12 +13,12 @@ You can read files in the attached repos (`--tools read,grep,find,ls`) to verify
 - `add_source`: `{ "type": "add_source", "role": "app|gitops|infra|k8s_dump|prom_targets", "path": "/abs/path" }`
 - `remove_source`: `{ "type": "remove_source", "path": "/abs/path" }`
 - `update_notes`: `{ "type": "update_notes", "notes": "updated project context notes" }`
-- `upsert_journey`: `{ "type": "upsert_journey", "journey": { "id": "add-new-job", "name": "Add new job", "entrypoint": "POST /jobs", "steps": ["net-ingress-easyshortlist", "net-service-app", "easyshortlist", "infra-statefulset-postgres"] } }`
+- `upsert_journey`: `{ "type": "upsert_journey", "journey": { "id": "add-new-job", "name": "Add new job", "entrypoint": "POST /jobs", "steps": ["net-ingress-checkout-app", "net-service-app", "checkout-app", "infra-statefulset-postgres"] } }`
 - `delete_journey`: `{ "type": "delete_journey", "journey_id": "old-journey-id" }`
-- `set_placement`: `{ "type": "set_placement", "node_id": "infra-deployment-app", "host": "sitaw-amd" }`
+- `set_placement`: `{ "type": "set_placement", "node_id": "infra-deployment-app", "host": "worker-01" }`
 - `trigger_probe`: `{ "type": "trigger_probe", "deep_pi": false }`
 - `trigger_verify`: `{ "type": "trigger_verify", "gap_id": "" }`
-- `trigger_fix`: `{ "type": "trigger_fix", "gap_id": "app:easyshortlist:trace_enabled" }`
+- `trigger_fix`: `{ "type": "trigger_fix", "gap_id": "app:checkout-app:trace_enabled" }`
 
 ## Output Contract
 End your response with a single fenced JSON block:

@@ -19,9 +19,9 @@ func TestProjectContextMultiRepoAndChatDiagramMutation(t *testing.T) {
 	defer st.Close()
 
 	fixture := filepath.Join("..", "..", "examples", "checkout-platform")
-	infraDir := filepath.Join(t.TempDir(), "hosts", "sitaw-amd")
+	infraDir := filepath.Join(t.TempDir(), "hosts", "worker-01")
 	_ = os.MkdirAll(infraDir, 0o755)
-	_ = os.WriteFile(filepath.Join(infraDir, "default.nix"), []byte("{\n  networking.hostName = \"sitaw-amd\";\n}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(infraDir, "default.nix"), []byte("{\n  networking.hostName = \"worker-01\";\n}\n"), 0o644)
 
 	proj, err := st.EnsureProject(ctx, "checkout", "checkout-platform", "Multi-team checkout app")
 	if err != nil {
@@ -40,7 +40,7 @@ func TestProjectContextMultiRepoAndChatDiagramMutation(t *testing.T) {
 			return "```json\n" +
 				`{"reply":"Added infra hosts, refreshed topology, and added the Add New Job journey.","actions":[` +
 				`{"type":"add_source","role":"infra","path":"` + filepath.Dir(infraDir) + `"},` +
-				`{"type":"update_notes","notes":"Checkout runs on sitaw-amd"},` +
+				`{"type":"update_notes","notes":"Checkout runs on worker-01"},` +
 				`{"type":"trigger_probe","deep_pi":false},` +
 				`{"type":"upsert_journey","journey":{"id":"add-new-job","name":"Add New Job","entrypoint":"POST /jobs","steps":["web-app","checkout-api","infra-statefulset-pg-main"]}}` +
 				"]}\n" +
@@ -53,17 +53,17 @@ func TestProjectContextMultiRepoAndChatDiagramMutation(t *testing.T) {
 	if len(res.AppliedActions) != 4 {
 		t.Fatalf("expected 4 applied actions, got %d: %+v", len(res.AppliedActions), res.AppliedActions)
 	}
-	if res.Project.ContextNotes != "Checkout runs on sitaw-amd" {
+	if res.Project.ContextNotes != "Checkout runs on worker-01" {
 		t.Fatalf("expected updated notes, got %q", res.Project.ContextNotes)
 	}
 	foundHost := false
 	for _, n := range res.Blueprint.Nodes {
-		if n.Label == "sitaw-amd" && n.RuntimeType == "host" {
+		if n.Label == "worker-01" && n.RuntimeType == "host" {
 			foundHost = true
 		}
 	}
 	if !foundHost {
-		t.Fatal("expected sitaw-amd host node after chat add_source + trigger_probe")
+		t.Fatal("expected worker-01 host node after chat add_source + trigger_probe")
 	}
 	foundJourney := false
 	for _, j := range res.Blueprint.Journeys {
@@ -82,7 +82,7 @@ func TestProjectContextMultiRepoAndChatDiagramMutation(t *testing.T) {
 func TestParsePiModelsAndArgs(t *testing.T) {
 	sample := "provider        model                         context  max-out  thinking  images\n" +
 		"antigravity     claude-opus-5-5               1M       65.5K    yes       yes\n" +
-		"malunggay-ai    vela:local/auto               127.0K   16.4K    yes       no\n"
+		"local-llm    vela:local/auto               127.0K   16.4K    yes       no\n"
 	models := chat.ParseListModelsOutput(sample)
 	if len(models) != 2 || models[0].ID != "antigravity/claude-opus-5-5" || !models[0].Thinking {
 		t.Fatalf("unexpected parsed models: %+v", models)

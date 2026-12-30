@@ -18,7 +18,7 @@ Return a single JSON object matching:
 ```json
 {
   "placements": [
-    { "app": "checkout-api", "workload": "infra-deployment-checkout-api", "host": "sitaw-amd", "evidence": "k8s/checkout-api-deployment.yaml:1" }
+    { "app": "checkout-api", "workload": "infra-deployment-checkout-api", "host": "worker-01", "evidence": "k8s/checkout-api-deployment.yaml:1" }
   ],
   "network_hops": [
     { "journey_id": "checkout", "from": "net-ingress-checkout", "to": "net-service-web-app", "kind": "ingress", "tls": "yes", "evidence": "k8s/ingress.yaml:8" }
