@@ -1818,6 +1818,8 @@
             chatMessages = d.messages || chatMessages;
             if (d.applied_actions?.length) {
               notify(`Applied ${d.applied_actions.length} diagram/project update(s)`);
+              loadRuntimeConfig();
+              loadLiveTelemetry();
             }
           }
           if (chatScrollEl) chatScrollEl.scrollTop = chatScrollEl.scrollHeight;
