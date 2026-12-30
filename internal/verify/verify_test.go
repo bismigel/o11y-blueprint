@@ -2,6 +2,7 @@ package verify_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -248,5 +249,27 @@ func TestCheckTracesLivePIIGuard(t *testing.T) {
 	cleanGap, _ := st.GetGap(ctx, "app:checkout-api:trace_enabled")
 	if cleanGap.Receipt == nil || cleanGap.Receipt.Status != "pass" || !strings.Contains(cleanGap.Receipt.EvidenceOutput, "PII check: clean") {
 		t.Fatalf("expected clean PII pass receipt, got %+v", cleanGap.Receipt)
+	}
+}
+
+func TestRegressionTrackingAndWebhook(t *testing.T) {
+	ctx := context.Background()
+	var gotBody string
+	wh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if txt, ok := payload["text"].(string); ok {
+			gotBody = txt
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer wh.Close()
+
+	res := &verify.Result{Checked: 2, Failed: []string{"app:web:red_metrics"}, Regressed: []string{"app:web:red_metrics"}}
+	if err := verify.SendWebhook(ctx, wh.URL, "demo", model.ScoreSummary{Overall: 50, App: 40, Infra: 60, Network: 50}, res); err != nil {
+		t.Fatalf("SendWebhook failed: %v", err)
+	}
+	if !strings.Contains(gotBody, "1 regression(s)") || !strings.Contains(gotBody, "app:web:red_metrics") {
+		t.Fatalf("unexpected webhook payload: %q", gotBody)
 	}
 }

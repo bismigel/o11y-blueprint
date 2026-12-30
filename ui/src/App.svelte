@@ -122,8 +122,13 @@
       blueprint = d.blueprint || null;
       snapshots = d.snapshots || [];
       readOnly = true;
-      project = d.project || null;
-      projects = d.projects || [];
+      if (d.projects_data && Object.keys(d.projects_data).length > 0) {
+        projects = Object.values(d.projects_data).map((p) => ({ id: p.id, name: p.name }));
+        project = d.project || { id: blueprint?.project || projects[0].id, name: blueprint?.project || projects[0].name };
+      } else {
+        project = d.project || null;
+        projects = d.projects || [];
+      }
       chatMessages = d.messages || [];
       if (project) notesDraft = project.context_notes || '';
       if (blueprint?.journeys?.length && !selectedJourneyId) {
@@ -1331,6 +1336,23 @@
 
   async function switchProject(projectId) {
     if (!projectId || projectId === project?.id) return;
+    if (isOfflineHydrated()) {
+      const entry = window.__BLUEPRINT_DATA__?.projects_data?.[projectId];
+      if (!entry) return;
+      project = { id: entry.id, name: entry.name };
+      blueprint = entry.blueprint || null;
+      snapshots = entry.snapshots || [];
+      selectedNodeId = null;
+      selectedEdgeId = null;
+      selectedGapId = null;
+      blastNodeId = '';
+      selectedJourneyId = blueprint?.journeys?.[0]?.id || '';
+      netSubMode = blueprint?.journeys?.length ? 'journey' : 'host_flows';
+      dragOffsets = {};
+      notify(`Switched demo to ${entry.name}`);
+      setTimeout(() => resetView(), 40);
+      return;
+    }
     busy = 'proj';
     try {
       const res = await fetch('/api/projects/switch', {

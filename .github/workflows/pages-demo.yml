@@ -30,7 +30,7 @@ jobs:
         run: |
           npm ci --no-audit --no-fund || npm install --no-audit --no-fund
           npm run build
-      - name: Build binary and generate offline demo
+      - name: Build binary and generate multi-project offline demo
         env:
           CGO_ENABLED: "0"
         run: |
@@ -44,7 +44,16 @@ jobs:
             --k8s-dump examples/checkout-platform/k8s-dump.json \
             --prom-targets examples/checkout-platform/prom-targets.json \
             --db /tmp/pages-demo.db
-          ./o11y-blueprint export --db /tmp/pages-demo.db --html ./_site/index.html
+
+          BUNDLE_ARGS=""
+          if git clone --depth 1 https://github.com/GoogleCloudPlatform/microservices-demo.git /tmp/online-boutique; then
+            ./o11y-blueprint probe /tmp/online-boutique \
+              --iac /tmp/online-boutique/kubernetes-manifests \
+              --db /tmp/online-boutique.db
+            BUNDLE_ARGS="--bundle online-boutique=/tmp/online-boutique.db"
+          fi
+
+          ./o11y-blueprint export --db /tmp/pages-demo.db $BUNDLE_ARGS --html ./_site/index.html
       - uses: actions/upload-pages-artifact@v3
         with:
           path: ./_site
