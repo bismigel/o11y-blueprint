@@ -2,11 +2,13 @@ package remediate
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -381,8 +383,24 @@ func defaultPRCreator(ctx context.Context, wtDir, branch string, gap model.Gap) 
 		return "", fmt.Errorf("git commit: %w (%s)", err, strings.TrimSpace(out))
 	}
 	remoteURL, _ := runGit(ctx, wtDir, "remote", "get-url", "origin")
+	remoteURL = strings.TrimSpace(remoteURL)
 	if !strings.Contains(remoteURL, "github.com") {
-		// Non-GitHub remote (e.g. local Forgejo): keep the committed local branch ready for review/push.
+		// Non-GitHub remote (e.g. Forgejo/Gitea): attempt non-interactive push and open PR or return compare URL.
+		if remoteURL == "" {
+			return "branch:" + branch, nil
+		}
+		pushOut, err := runGit(ctx, wtDir, "push", "-u", "origin", branch)
+		if err != nil {
+			// Offline, no push permission, or pre-push hook failed: preserve the verified local branch.
+			return "branch:" + branch, nil
+		}
+		compareURL := extractCompareURL(pushOut)
+		if prURL := createForgejoPR(ctx, remoteURL, compareURL, branch, gap); prURL != "" {
+			return prURL, nil
+		}
+		if compareURL != "" {
+			return compareURL, nil
+		}
 		return "branch:" + branch, nil
 	}
 	if out, err := runGit(ctx, wtDir, "push", "-u", "origin", branch); err != nil {
@@ -403,6 +421,67 @@ func defaultPRCreator(ctx context.Context, wtDir, branch string, gap model.Gap) 
 		return "", fmt.Errorf("gh pr create: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+var compareURLRe = regexp.MustCompile(`https?://[^\s]+/compare/[^\s]+`)
+
+func extractCompareURL(pushOut string) string {
+	return strings.TrimSpace(compareURLRe.FindString(pushOut))
+}
+
+func createForgejoPR(ctx context.Context, remoteURL, compareURL, branch string, gap model.Gap) string {
+	token := strings.TrimSpace(os.Getenv("FORGEJO_TOKEN"))
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("GITEA_TOKEN"))
+	}
+	if token == "" {
+		return ""
+	}
+	// Derive API base + owner/repo from remoteURL or compareURL (e.g. http://127.0.0.1:18085/owner/repo.git).
+	src := remoteURL
+	if !strings.HasPrefix(src, "http://") && !strings.HasPrefix(src, "https://") {
+		src = compareURL
+	}
+	if !strings.HasPrefix(src, "http://") && !strings.HasPrefix(src, "https://") {
+		return ""
+	}
+	parts := strings.SplitN(src, "://", 2)
+	scheme := parts[0]
+	rest := strings.TrimSuffix(parts[1], ".git")
+	segs := strings.Split(rest, "/")
+	if len(segs) < 3 {
+		return ""
+	}
+	apiURL := fmt.Sprintf("%s://%s/api/v1/repos/%s/%s/pulls", scheme, segs[0], segs[1], segs[2])
+	payload, _ := json.Marshal(map[string]any{
+		"title": fmt.Sprintf("WIP: o11y: %s (%s)", gap.Title, gap.TargetID),
+		"body":  fmt.Sprintf("Automated fix for `%s` verified by o11y-blueprint proof check.", gap.ID),
+		"head":  branch,
+		"base":  "main",
+	})
+	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(tctx, http.MethodPost, apiURL, bytes.NewReader(payload))
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "token "+token)
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+	var out struct {
+		HTMLURL string `json:"html_url"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) == nil && out.HTMLURL != "" {
+		return out.HTMLURL
+	}
+	return ""
 }
 
 func parseOutcome(raw string) piFixOutcome {
