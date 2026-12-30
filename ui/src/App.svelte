@@ -81,6 +81,7 @@
 
   // Agent Fix modal state
   let showFixModal = $state(false);
+  let showGapDetailModal = $state(false);
   let fixTargetGap = $state(null);
   let fixModelChoice = $state('');
   let fixRepoChoice = $state('');
@@ -2000,6 +2001,56 @@
             {/if}
           {/if}
         {:else}
+          {#if selectedGap}
+            <div class="card" style="border-color:var(--app);background:var(--surface-2);">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <span style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;color:var(--app);font-weight:700;">Selected Gap Details</span>
+                <div style="display:flex;gap:5px;">
+                  <button class="active" onclick={() => (showGapDetailModal = true)} title="Open full gap details, receipt, PR, and diff in a popup">
+                    Expand
+                  </button>
+                  <button onclick={() => { selectedGapId = null; showGapDetailModal = false; }}>Close</button>
+                </div>
+              </div>
+              <div style="font-weight:700;margin-top:4px;">{selectedGap.title}</div>
+              <div style="font-size:11px;color:var(--muted);margin-top:2px;">{selectedGap.id}</div>
+
+              {#if selectedGap.pr_url}
+                <div style="margin-top:8px;">
+                  {#if selectedGap.pr_url.startsWith('branch:')}
+                    <span class="pill ok">Local Branch Fix Ready</span>
+                    <pre class="code" style="margin-top:5px;">git diff HEAD..{selectedGap.pr_url.slice(7)}
+git merge {selectedGap.pr_url.slice(7)}</pre>
+                  {:else}
+                    <span class="pill ok">Pull Request:</span>
+                    <a href={selectedGap.pr_url} target="_blank" rel="noreferrer" style="color:var(--app);margin-left:4px;word-break:break-all;">{selectedGap.pr_url}</a>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if selectedGap.status === 'needs_human' && selectedGap.recommendation}
+                <div style="margin-top:8px;">
+                  <span class="pill warn">Human Handoff &rarr; {selectedGap.recommendation.target_team}</span>
+                  <p style="margin:6px 0 4px;"><strong>Impact:</strong> {selectedGap.recommendation.impact}</p>
+                  <pre class="code">{selectedGap.recommendation.exact_action}</pre>
+                </div>
+              {/if}
+
+              {#if selectedGap.verification_receipt}
+                <div style="margin-top:8px;">
+                  {#if selectedGap.verification_receipt.status === 'pass'}
+                    <span class="pill ok">Runtime Verification Receipt (Pass)</span>
+                  {:else}
+                    <span class="pill danger">Last Runtime Check (Failed)</span>
+                  {/if}
+                  <div style="font-size:11px;color:var(--muted);margin-top:4px;">
+                    {selectedGap.verification_receipt.method} · {selectedGap.verification_receipt.evidence_output}
+                  </div>
+                </div>
+              {/if}
+            </div>
+          {/if}
+
           <div class="melt-bar">
             <button class={filterPillar === '' ? 'active' : ''} onclick={() => (filterPillar = '')}>
               All ({allGaps.length})
@@ -2078,52 +2129,6 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
             </div>
           {/if}
 
-          {#if selectedGap}
-            <div class="card" style="border-color:var(--app);background:var(--surface-2);">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-                <span style="font-size:10px;text-transform:uppercase;letter-spacing:0.06em;color:var(--app);font-weight:700;">Selected Gap Details</span>
-                <button onclick={() => (selectedGapId = null)}>Close</button>
-              </div>
-              <div style="font-weight:700;margin-top:4px;">{selectedGap.title}</div>
-              <div style="font-size:11px;color:var(--muted);margin-top:2px;">{selectedGap.id}</div>
-
-              {#if selectedGap.pr_url}
-                <div style="margin-top:8px;">
-                  {#if selectedGap.pr_url.startsWith('branch:')}
-                    <span class="pill ok">Local Branch Fix Ready</span>
-                    <div style="font-size:11px;color:var(--muted);margin-top:5px;">
-                      Committed on branch <code>{selectedGap.pr_url.slice(7)}</code> (your current branch was not modified):
-                    </div>
-                    <pre class="code" style="margin-top:5px;">git diff HEAD..{selectedGap.pr_url.slice(7)}
-git merge {selectedGap.pr_url.slice(7)}</pre>
-                  {:else}
-                    <span class="pill ok">Pull Request:</span>
-                    <a href={selectedGap.pr_url} target="_blank" rel="noreferrer" style="color:var(--app);margin-left:4px;word-break:break-all;">{selectedGap.pr_url}</a>
-                  {/if}
-                </div>
-              {/if}
-
-              {#if selectedGap.status === 'needs_human' && selectedGap.recommendation}
-                <div style="margin-top:8px;">
-                  <span class="pill warn">Human Handoff &rarr; {selectedGap.recommendation.target_team}</span>
-                  <p style="margin:6px 0 4px;"><strong>Impact:</strong> {selectedGap.recommendation.impact}</p>
-                  <pre class="code">{selectedGap.recommendation.exact_action}</pre>
-                </div>
-              {/if}
-
-              {#if selectedGap.verification_receipt}
-                <div style="margin-top:8px;">
-                  {#if selectedGap.verification_receipt.status === 'pass'}
-                    <span class="pill ok">Runtime Verification Receipt (Pass)</span>
-                  {:else}
-                    <span class="pill danger">Last Runtime Check (Failed)</span>
-                  {/if}
-                  <pre class="code" style="margin-top:5px;">{JSON.stringify(selectedGap.verification_receipt, null, 2)}</pre>
-                </div>
-              {/if}
-            </div>
-          {/if}
-
           {#each filteredGaps as g (g.id)}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
@@ -2167,6 +2172,121 @@ git merge {selectedGap.pr_url.slice(7)}</pre>
   </div>
   </div>
 </div>
+
+{#if showGapDetailModal && selectedGap}
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div class="modal-backdrop" onclick={() => (showGapDetailModal = false)}>
+    <div class="modal modal-wide" onclick={(e) => e.stopPropagation()}>
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;">
+        <div style="flex:1;min-width:240px;">
+          <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
+            {#if selectedGap.priority}
+              <span class="pill {selectedGap.priority === 'P0' ? 'danger' : selectedGap.priority === 'P1' ? 'warn' : ''}">{selectedGap.priority}</span>
+            {/if}
+            <span class="pill">{gapMeltPillar(selectedGap)} · {pillarName(gapMeltPillar(selectedGap))}</span>
+            <span class="pill {selectedGap.layer}">{selectedGap.layer}</span>
+            {#if selectedGap.quick_win}<span class="pill ok">Quick Win</span>{/if}
+            <span class="pill {statusClass(selectedGap.status)}">{selectedGap.status}</span>
+          </div>
+          <h3 style="margin:8px 0 4px;font-size:17px;">{selectedGap.title}</h3>
+          <div style="font-size:11px;color:var(--muted);font-family:var(--mono);">
+            {selectedGap.id} · Target: {selectedGap.target_id}
+            {#if selectedGap.evidence_file} · Evidence: {selectedGap.evidence_file}{/if}
+            {#if selectedGap.updated_at} · Updated: {selectedGap.updated_at}{/if}
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button disabled={busy === selectedGap.id || readOnly} onclick={() => triggerVerify(selectedGap.id)}>
+            {busy === selectedGap.id ? 'Checking...' : 'Verify Live'}
+          </button>
+          <button
+            class="active"
+            disabled={busy === 'fix:' + selectedGap.id || selectedGap.status === 'resolved' || readOnly}
+            onclick={() => { showGapDetailModal = false; openFixModal(selectedGap); }}
+          >
+            Try Agent Fix
+          </button>
+          <button onclick={() => (showGapDetailModal = false)}>Close</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <strong style="font-size:12px;">Why This Matters</strong>
+        <p style="margin:6px 0 0;font-size:12px;color:var(--muted);line-height:1.5;">
+          {plainWhy(selectedGap.rule_id)}
+        </p>
+      </div>
+
+      {#if selectedGap.pr_url}
+        <div class="card" style="border-color:var(--ok);">
+          <strong style="font-size:12px;">Pull Request / Branch Fix</strong>
+          {#if selectedGap.pr_url.startsWith('branch:')}
+            <div style="font-size:12px;color:var(--muted);margin-top:6px;">
+              Committed on local branch <code>{selectedGap.pr_url.slice(7)}</code>:
+            </div>
+            <pre class="code" style="margin-top:6px;">git diff HEAD..{selectedGap.pr_url.slice(7)}
+git merge {selectedGap.pr_url.slice(7)}</pre>
+          {:else}
+            <div style="margin-top:6px;">
+              <a href={selectedGap.pr_url} target="_blank" rel="noreferrer" style="color:var(--app);font-size:13px;word-break:break-all;">
+                {selectedGap.pr_url} &rarr;
+              </a>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      {#if selectedGap.status === 'needs_human' && selectedGap.recommendation}
+        <div class="card" style="border-color:var(--warn);">
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span class="pill warn">Human Handoff &rarr; {selectedGap.recommendation.target_team}</span>
+          </div>
+          <p style="margin:8px 0 6px;font-size:12px;"><strong>Impact:</strong> {selectedGap.recommendation.impact}</p>
+          <pre class="code">{selectedGap.recommendation.exact_action}</pre>
+        </div>
+      {/if}
+
+      {#if selectedGap.verification_receipt}
+        <div class="card" style="border-color:{selectedGap.verification_receipt.status === 'pass' ? 'var(--ok)' : 'var(--danger)'};">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <strong style="font-size:12px;">Runtime Verification Receipt</strong>
+            <span class="pill {selectedGap.verification_receipt.status === 'pass' ? 'ok' : 'danger'}">
+              {selectedGap.verification_receipt.status === 'pass' ? 'PASS' : 'FAILED'}
+            </span>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin-top:6px;">
+            Method: <code>{selectedGap.verification_receipt.method}</code> · Checked: <code>{selectedGap.verification_receipt.checked_at}</code>
+          </div>
+          <div style="font-size:12px;margin-top:4px;">{selectedGap.verification_receipt.evidence_output}</div>
+          <pre class="code" style="margin-top:8px;">{JSON.stringify(selectedGap.verification_receipt, null, 2)}</pre>
+        </div>
+      {:else}
+        <div class="card" style="color:var(--muted);font-size:12px;">
+          No runtime verification receipt recorded yet. Click <strong>Verify Live</strong> or <strong>Sync</strong> in the top bar to test this check against your live stack.
+        </div>
+      {/if}
+
+      {#if lastFixResult && lastFixResult.gap_id === selectedGap.id}
+        <div class="card">
+          <strong style="font-size:12px;">Latest Agent Fix Diff</strong>
+          {#if lastFixResult.summary}
+            <div style="font-size:12px;margin-top:6px;">{lastFixResult.summary}</div>
+          {/if}
+          {#if lastFixResult.diff_patch}
+            <div class="diff-viewer" style="margin-top:8px;">
+              {#each lastFixResult.diff_patch.split('\n') as line, idx (idx)}
+                <div class={diffLineClass(line)}>{line}</div>
+              {/each}
+            </div>
+          {:else if lastFixResult.diff_stat}
+            <pre class="code" style="margin-top:8px;">{lastFixResult.diff_stat}</pre>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
 
 {#if showProjectModal}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
