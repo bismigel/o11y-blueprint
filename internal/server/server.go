@@ -63,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/export/markdown", s.handleExportMarkdown)
 	mux.HandleFunc("POST /api/fix", s.guardWrite(s.handleFix))
 	mux.HandleFunc("POST /api/fix/stream", s.guardWrite(s.handleFixStream))
+	mux.HandleFunc("POST /api/gaps/open-pr", s.guardWrite(s.handleOpenPR))
 	mux.HandleFunc("POST /api/verify", s.guardWrite(s.handleVerify))
 	mux.HandleFunc("GET /api/runtime/config", s.handleGetRuntimeConfig)
 	mux.HandleFunc("POST /api/runtime/sync", s.guardWrite(s.handleSyncRuntime))
@@ -313,6 +314,58 @@ func (s *Server) handleFix(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("[fix] done gap=%s status=%s pr=%s", body.GapID, res.Status, res.PRURL)
 	writeJSON(w, http.StatusOK, map[string]any{"result": res})
+}
+
+func (s *Server) handleOpenPR(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		GapID string `json:"gap_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.GapID == "" {
+		writeErr(w, http.StatusBadRequest, "gap_id is required")
+		return
+	}
+	ctx := r.Context()
+	gap, err := s.Store.GetGap(ctx, body.GapID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "gap not found: "+body.GapID)
+		return
+	}
+	var repoDirs []string
+	if proj, err := s.Store.ActiveProject(ctx); err == nil && proj != nil {
+		for _, src := range proj.Sources {
+			if src.Role == "app" || src.Role == "gitops" || src.Role == "infra" {
+				repoDirs = append(repoDirs, src.Path)
+			}
+		}
+	}
+	if active := s.activeRepoPath(ctx); active != "" {
+		repoDirs = append(repoDirs, active)
+	}
+	log.Printf("[open-pr] starting gap=%s pr_url=%s", gap.ID, gap.PRURL)
+	prURL, out, err := remediate.PushAndOpenPR(ctx, repoDirs, *gap)
+	if err != nil {
+		log.Printf("[open-pr] error gap=%s err=%v", gap.ID, err)
+		msg := err.Error()
+		if out != "" {
+			if len(out) > 600 {
+				out = out[len(out)-600:]
+			}
+			msg = msg + "\n" + out
+		}
+		writeErr(w, http.StatusInternalServerError, msg)
+		return
+	}
+	updated, err := s.Store.SetAgentInProgress(ctx, gap.ID, prURL)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	log.Printf("[open-pr] done gap=%s pr=%s", gap.ID, prURL)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"pr_url": prURL,
+		"output": out,
+		"gap":    updated,
+	})
 }
 
 func (s *Server) handleFixStream(w http.ResponseWriter, r *http.Request) {

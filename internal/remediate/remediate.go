@@ -484,6 +484,95 @@ func createForgejoPR(ctx context.Context, remoteURL, compareURL, branch string, 
 	return ""
 }
 
+// PushAndOpenPR pushes an existing local o11y fix branch (gap.PRURL == "branch:<name>")
+// to origin and creates a Draft/WIP PR (or returns a compare URL). It searches repoDirs
+// to find the git repository containing the branch.
+func PushAndOpenPR(ctx context.Context, repoDirs []string, gap model.Gap) (string, string, error) {
+	if !strings.HasPrefix(gap.PRURL, "branch:") {
+		return "", "", fmt.Errorf("gap %s does not have a local branch fix (pr_url=%q)", gap.ID, gap.PRURL)
+	}
+	branch := strings.TrimSpace(strings.TrimPrefix(gap.PRURL, "branch:"))
+	if branch == "" {
+		return "", "", fmt.Errorf("empty branch name for gap %s", gap.ID)
+	}
+
+	var repoDir string
+	seen := map[string]bool{}
+	for _, dir := range repoDirs {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		checkDir := dir
+		if info, err := os.Stat(checkDir); err == nil && !info.IsDir() {
+			checkDir = filepath.Dir(checkDir)
+		}
+		top, err := runGit(ctx, checkDir, "rev-parse", "--show-toplevel")
+		if err != nil {
+			continue
+		}
+		top = strings.TrimSpace(top)
+		if seen[top] {
+			continue
+		}
+		seen[top] = true
+		if _, err := runGit(ctx, top, "rev-parse", "--verify", "refs/heads/"+branch); err == nil {
+			repoDir = top
+			break
+		}
+	}
+	if repoDir == "" {
+		return "", "", fmt.Errorf("local branch %q not found in attached repositories", branch)
+	}
+
+	remoteURL, err := runGit(ctx, repoDir, "remote", "get-url", "origin")
+	if err != nil || strings.TrimSpace(remoteURL) == "" {
+		return "", "", fmt.Errorf("no origin remote configured in %s", repoDir)
+	}
+	remoteURL = strings.TrimSpace(remoteURL)
+
+	// Allow up to 5 minutes so repo pre-push CI hooks (tests, schema checks) can complete.
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+
+	pushOut, err := runGit(pctx, repoDir, "push", "-u", "origin", branch)
+	if err != nil {
+		return "", strings.TrimSpace(pushOut), fmt.Errorf("git push failed: %w", err)
+	}
+
+	if !strings.Contains(remoteURL, "github.com") {
+		compareURL := extractCompareURL(pushOut)
+		if prURL := createForgejoPR(pctx, remoteURL, compareURL, branch, gap); prURL != "" {
+			return prURL, strings.TrimSpace(pushOut), nil
+		}
+		if compareURL != "" {
+			return compareURL, strings.TrimSpace(pushOut), nil
+		}
+		if strings.HasPrefix(remoteURL, "http://") || strings.HasPrefix(remoteURL, "https://") {
+			base := strings.TrimSuffix(remoteURL, ".git")
+			return fmt.Sprintf("%s/compare/main...%s", base, branch), strings.TrimSpace(pushOut), nil
+		}
+		return "", strings.TrimSpace(pushOut), fmt.Errorf("branch %s pushed, but could not determine PR or compare URL", branch)
+	}
+
+	cmd := exec.CommandContext(pctx, "gh", "pr", "create", "--draft",
+		"--title", fmt.Sprintf("o11y: %s (%s)", gap.Title, gap.TargetID),
+		"--body", fmt.Sprintf("Automated fix for `%s` verified by o11y-blueprint proof check.", gap.ID),
+		"--head", branch,
+	)
+	cmd.Dir = repoDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		viewCmd := exec.CommandContext(pctx, "gh", "pr", "view", branch, "--json", "url", "-q", ".url")
+		viewCmd.Dir = repoDir
+		if viewOut, verr := viewCmd.Output(); verr == nil && strings.TrimSpace(string(viewOut)) != "" {
+			return strings.TrimSpace(string(viewOut)), strings.TrimSpace(pushOut), nil
+		}
+		return "", strings.TrimSpace(string(out)), fmt.Errorf("gh pr create failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), strings.TrimSpace(pushOut), nil
+}
+
 func parseOutcome(raw string) piFixOutcome {
 	var out piFixOutcome
 	if m := jsonFenceRe.FindStringSubmatch(raw); len(m) == 2 {

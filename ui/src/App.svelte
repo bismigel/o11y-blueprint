@@ -941,6 +941,30 @@
     }
   }
 
+  async function openPRForGap(gap) {
+    if (readOnly) { notify('Read-only mode enabled'); return; }
+    if (!gap?.id) return;
+    busy = 'pr:' + gap.id;
+    try {
+      const res = await fetch('/api/gaps/open-pr', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ gap_id: gap.id }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (lastFixResult && lastFixResult.gap_id === gap.id && data.pr_url) {
+        lastFixResult = { ...lastFixResult, pr_url: data.pr_url };
+      }
+      await load();
+      notify(data.pr_url ? `PR ready: ${data.pr_url}` : 'Branch pushed');
+    } catch (e) {
+      notify('Push & Open PR failed: ' + e.message);
+    } finally {
+      busy = '';
+    }
+  }
+
   // Agent Fix modal: 4-step progress + target highlighting.
   const fixSteps = ['worktree', 'agent', 'proof', 'commit'];
   const fixStepLabels = ['Worktree', 'Agent Editing', 'Proof Check', 'Commit / PR'];
@@ -2087,7 +2111,14 @@
                   {#if selectedGapAction.kind === 'branch'}
                     <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
                       <span class="pill ok">{selectedGapAction.badge}</span>
-                      <div style="display:flex;gap:4px;">
+                      <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                        <button
+                          class="btn-link compact ok"
+                          disabled={busy === 'pr:' + selectedGap.id || readOnly}
+                          onclick={() => openPRForGap(selectedGap)}
+                        >
+                          {busy === 'pr:' + selectedGap.id ? 'Pushing...' : 'Push & Open PR'}
+                        </button>
                         <button style="padding:2px 7px;font-size:11px;" onclick={() => copyText(selectedGapAction.diffCmd, 'Diff command')}>Copy Diff</button>
                         <button style="padding:2px 7px;font-size:11px;" onclick={() => copyText(selectedGapAction.mergeCmd, 'Merge command')}>Copy Merge</button>
                       </div>
@@ -2317,6 +2348,14 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
             >
               {selectedGapAction.label} &#8599;
             </a>
+          {:else if selectedGapAction?.kind === 'branch'}
+            <button
+              class="btn-link ok"
+              disabled={busy === 'pr:' + selectedGap.id || readOnly}
+              onclick={() => openPRForGap(selectedGap)}
+            >
+              {busy === 'pr:' + selectedGap.id ? 'Pushing & Opening PR...' : 'Push & Open PR'}
+            </button>
           {/if}
           <button disabled={busy === selectedGap.id || readOnly} onclick={() => triggerVerify(selectedGap.id)}>
             {busy === selectedGap.id ? 'Checking...' : 'Verify Live'}
@@ -2347,7 +2386,14 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
               <span class="pill {selectedGapAction.kind === 'pr' || selectedGapAction.kind === 'compare' || selectedGapAction.kind === 'branch' ? 'ok' : ''}">{selectedGapAction.badge}</span>
             </div>
             {#if selectedGapAction.kind === 'branch'}
-              <div style="display:flex;gap:6px;">
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button
+                  class="btn-link compact ok"
+                  disabled={busy === 'pr:' + selectedGap.id || readOnly}
+                  onclick={() => openPRForGap(selectedGap)}
+                >
+                  {busy === 'pr:' + selectedGap.id ? 'Pushing & Opening PR...' : 'Push & Open PR'}
+                </button>
                 <button onclick={() => copyText(selectedGapAction.diffCmd, 'Diff command')}>Copy Diff</button>
                 <button onclick={() => copyText(selectedGapAction.mergeCmd, 'Merge command')}>Copy Merge</button>
               </div>
@@ -2607,6 +2653,13 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
             <pre class="code">{fixDiffCmd}
 {fixMergeCmd}</pre>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button
+                class="btn-link compact ok"
+                disabled={busy === 'pr:' + fixTargetGap.id || readOnly}
+                onclick={() => openPRForGap(fixTargetGap)}
+              >
+                {busy === 'pr:' + fixTargetGap.id ? 'Pushing & Opening PR...' : 'Push & Open PR'}
+              </button>
               <button onclick={() => copyText(fixDiffCmd, 'Diff command')}>Copy Diff Command</button>
               <button onclick={() => copyText(fixMergeCmd, 'Merge command')}>Copy Merge Command</button>
             </div>

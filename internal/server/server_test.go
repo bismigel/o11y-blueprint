@@ -95,6 +95,7 @@ func TestReadOnlyModeBlocksMutations(t *testing.T) {
 	// Mutating endpoints are blocked with 403.
 	for _, tc := range []struct{ path, body string }{
 		{"/api/fix", `{"gap_id":"app:checkout-api:red_metrics"}`},
+		{"/api/gaps/open-pr", `{"gap_id":"app:checkout-api:red_metrics"}`},
 		{"/api/projects/sources", `{"role":"gitops","path":"/tmp/x"}`},
 	} {
 		res := post(tc.path, tc.body)
