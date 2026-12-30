@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <rect x="1" y="1" width="30" height="30" rx="7.5" fill="#16181d" stroke="#2e323d" stroke-width="1.5"/>
+  <!-- Blueprint 3-layer topology paths -->
+  <path d="M9.5 11.5V21.5H20.5" stroke="#dedcd5" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M11.8 19.2L19.6 11.4" stroke="#d97797" stroke-width="1.9" stroke-linecap="round" stroke-dasharray="2.4 2.2"/>
+  <!-- Layer nodes (App / Infra / Network) -->
+  <circle cx="9.5" cy="9.5" r="2.6" fill="#16181d" stroke="#dedcd5" stroke-width="2"/>
+  <circle cx="9.5" cy="21.5" r="2.8" fill="#d97797"/>
+  <circle cx="22" cy="21.5" r="2.6" fill="#16181d" stroke="#dedcd5" stroke-width="2"/>
+  <!-- Jiffley Labs signature 4-point sparkle -->
+  <path d="M22.5 5.2L23.85 8.65L27.3 10L23.85 11.35L22.5 14.8L21.15 11.35L17.7 10L21.15 8.65Z" fill="#f2b84b"/>
+</svg>
