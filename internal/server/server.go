@@ -775,6 +775,9 @@ func (s *Server) handleProjectWizard(w http.ResponseWriter, r *http.Request) {
 		PromURL      string   `json:"prom_url"`
 		LogsURL      string   `json:"logs_url"`
 		TracesURL    string   `json:"traces_url"`
+		AlertsURL    string   `json:"alerts_url"`
+		GrafanaURL   string   `json:"grafana_url"`
+		DatadogSite  string   `json:"datadog_site"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Name) == "" {
 		writeErr(w, http.StatusBadRequest, "project name is required")
@@ -800,16 +803,25 @@ func (s *Server) handleProjectWizard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.K8sNamespace != "" {
-		_ = s.Store.SetMeta(ctx, "runtime_namespace", strings.TrimSpace(body.K8sNamespace))
+		_ = s.Store.SetMeta(ctx, "k8s_namespace", strings.TrimSpace(body.K8sNamespace))
 	}
 	if body.PromURL != "" {
-		_ = s.Store.SetMeta(ctx, "runtime_prom_url", strings.TrimSpace(body.PromURL))
+		_ = s.Store.SetMeta(ctx, "prom_url", strings.TrimSpace(body.PromURL))
 	}
 	if body.LogsURL != "" {
-		_ = s.Store.SetMeta(ctx, "runtime_logs_url", strings.TrimSpace(body.LogsURL))
+		_ = s.Store.SetMeta(ctx, "logs_url", strings.TrimSpace(body.LogsURL))
 	}
 	if body.TracesURL != "" {
-		_ = s.Store.SetMeta(ctx, "runtime_traces_url", strings.TrimSpace(body.TracesURL))
+		_ = s.Store.SetMeta(ctx, "traces_url", strings.TrimSpace(body.TracesURL))
+	}
+	if body.AlertsURL != "" {
+		_ = s.Store.SetMeta(ctx, "alerts_url", strings.TrimSpace(body.AlertsURL))
+	}
+	if body.GrafanaURL != "" {
+		_ = s.Store.SetMeta(ctx, "grafana_url", strings.TrimSpace(body.GrafanaURL))
+	}
+	if body.DatadogSite != "" {
+		_ = s.Store.SetMeta(ctx, "datadog_site", strings.TrimSpace(body.DatadogSite))
 	}
 
 	cloneRoot := filepath.Join(os.TempDir(), "o11y-blueprint-repos", p.ID)

@@ -236,19 +236,19 @@ func Send(ctx context.Context, opts Options) (*Result, error) {
 		case "set_runtime_config":
 			changed := false
 			if act.K8sNamespace != "" {
-				_ = opts.Store.SetMeta(ctx, "runtime_namespace", strings.TrimSpace(act.K8sNamespace))
+				_ = opts.Store.SetMeta(ctx, "k8s_namespace", strings.TrimSpace(act.K8sNamespace))
 				changed = true
 			}
 			if act.PromURL != "" {
-				_ = opts.Store.SetMeta(ctx, "runtime_prom_url", strings.TrimSpace(act.PromURL))
+				_ = opts.Store.SetMeta(ctx, "prom_url", strings.TrimSpace(act.PromURL))
 				changed = true
 			}
 			if act.LogsURL != "" {
-				_ = opts.Store.SetMeta(ctx, "runtime_logs_url", strings.TrimSpace(act.LogsURL))
+				_ = opts.Store.SetMeta(ctx, "logs_url", strings.TrimSpace(act.LogsURL))
 				changed = true
 			}
 			if act.TracesURL != "" {
-				_ = opts.Store.SetMeta(ctx, "runtime_traces_url", strings.TrimSpace(act.TracesURL))
+				_ = opts.Store.SetMeta(ctx, "traces_url", strings.TrimSpace(act.TracesURL))
 				changed = true
 			}
 			if changed {
@@ -322,9 +322,9 @@ func Send(ctx context.Context, opts Options) (*Result, error) {
 			}
 		case "trigger_verify":
 			k8sDump, _ := opts.Store.GetMeta(ctx, "k8s_dump")
-			promURL, _ := opts.Store.GetMeta(ctx, "runtime_prom_url")
-			logsURL, _ := opts.Store.GetMeta(ctx, "runtime_logs_url")
-			tracesURL, _ := opts.Store.GetMeta(ctx, "runtime_traces_url")
+			promURL, _ := opts.Store.GetMeta(ctx, "prom_url")
+			logsURL, _ := opts.Store.GetMeta(ctx, "logs_url")
+			tracesURL, _ := opts.Store.GetMeta(ctx, "traces_url")
 			var promTargets []string
 			if raw, _ := opts.Store.GetMeta(ctx, "prom_targets"); raw != "" {
 				_ = json.Unmarshal([]byte(raw), &promTargets)

@@ -23,6 +23,9 @@
   let wizPromURL = $state('');
   let wizLogsURL = $state('');
   let wizTracesURL = $state('');
+  let wizAlertsURL = $state('');
+  let wizGrafanaURL = $state('');
+  let wizDatadogSite = $state('');
   let integStatus = $state(null);
   let integTargetStack = $state('');
   let integTestResults = $state({});
@@ -340,6 +343,9 @@
     wizPromURL = '';
     wizLogsURL = '';
     wizTracesURL = '';
+    wizAlertsURL = '';
+    wizGrafanaURL = '';
+    wizDatadogSite = '';
     loadIntegrations();
     showWizardModal = true;
   }
@@ -447,6 +453,9 @@
           prom_url: wizPromURL.trim(),
           logs_url: wizLogsURL.trim(),
           traces_url: wizTracesURL.trim(),
+          alerts_url: wizAlertsURL.trim(),
+          grafana_url: wizGrafanaURL.trim(),
+          datadog_site: wizDatadogSite.trim(),
         }),
       });
       const d = await res.json().catch(() => ({}));
@@ -463,6 +472,7 @@
       activeLayer = 'overview';
       notify(`Created & mapped project "${wizName.trim()}"`);
       await loadRuntimeConfig();
+      await loadLiveTelemetry();
     } catch (e) {
       notify('Project wizard failed: ' + e.message);
     } finally {
@@ -3210,9 +3220,12 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
           <strong style="font-size:12px;">Read-Only Runtime Endpoints (Optional — skip to start with static discovery)</strong>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px;">
             <input placeholder="K8s namespace (e.g. prod)" bind:value={wizK8sNs} />
-            <input placeholder="Metrics URL (http://... or k8s://ns/svc:port)" bind:value={wizPromURL} />
+            <input placeholder="Metrics URL (Prometheus / VictoriaMetrics)" bind:value={wizPromURL} />
             <input placeholder="Logs URL (VictoriaLogs / Loki)" bind:value={wizLogsURL} />
             <input placeholder="Traces URL (VictoriaTraces / Jaeger)" bind:value={wizTracesURL} />
+            <input placeholder="Alerts URL (vmalert / Prom rules)" bind:value={wizAlertsURL} />
+            <input placeholder="Grafana Browser URL (https://...)" bind:value={wizGrafanaURL} />
+            <input placeholder="Datadog Site (e.g. datadoghq.com)" bind:value={wizDatadogSite} />
           </div>
         </div>
 
