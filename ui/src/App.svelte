@@ -1079,14 +1079,24 @@
   );
   const gapDetailDiffFiles = $derived(parseGitHubDiff(gapDetailDiffPatch));
 
+  let gapDiffReqId = 0;
+
   async function loadGapDiff(gap) {
+    const reqId = ++gapDiffReqId;
     gapDiffData = null;
     gapDiffErr = '';
-    if (!gap || isOfflineHydrated()) return;
-    if (!gap.pr_url && gap.status !== 'agent_in_progress') return;
+    if (!gap || isOfflineHydrated()) {
+      gapDiffLoading = false;
+      return;
+    }
+    if (!gap.pr_url && gap.status !== 'agent_in_progress') {
+      gapDiffLoading = false;
+      return;
+    }
     gapDiffLoading = true;
     try {
       const res = await fetch('/api/gaps/diff?gap_id=' + encodeURIComponent(gap.id));
+      if (reqId !== gapDiffReqId) return;
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
         gapDiffErr = d.error || '';
@@ -1094,9 +1104,9 @@
       }
       gapDiffData = await res.json();
     } catch (e) {
-      gapDiffErr = e.message;
+      if (reqId === gapDiffReqId) gapDiffErr = e.message;
     } finally {
-      gapDiffLoading = false;
+      if (reqId === gapDiffReqId) gapDiffLoading = false;
     }
   }
 
@@ -2215,9 +2225,9 @@
                   <strong>{g.title}</strong>
                   <span class="pill {statusClass(g.status)}">{g.status}</span>
                 </div>
-                <div class="gap-actions" onclick={(e) => e.stopPropagation()}>
-                  <button disabled={busy === g.id || readOnly} onclick={() => triggerVerify(g.id)}>Verify</button>
-                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => openFixModal(g)}>Try Agent Fix</button>
+                <div class="gap-actions">
+                  <button disabled={busy === g.id || readOnly} onclick={(e) => { e.stopPropagation(); triggerVerify(g.id); }}>Verify</button>
+                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={(e) => { e.stopPropagation(); openFixModal(g); }}>Try Agent Fix</button>
                 </div>
               </div>
             {/each}
@@ -2234,9 +2244,9 @@
                   <strong>{g.title}</strong>
                   <span class="pill {statusClass(g.status)}">{g.status}</span>
                 </div>
-                <div class="gap-actions" onclick={(e) => e.stopPropagation()}>
-                  <button disabled={busy === g.id || readOnly} onclick={() => triggerVerify(g.id)}>Verify</button>
-                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => openFixModal(g)}>Try Agent Fix</button>
+                <div class="gap-actions">
+                  <button disabled={busy === g.id || readOnly} onclick={(e) => { e.stopPropagation(); triggerVerify(g.id); }}>Verify</button>
+                  <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={(e) => { e.stopPropagation(); openFixModal(g); }}>Try Agent Fix</button>
                 </div>
               </div>
             {/each}
@@ -2346,6 +2356,7 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
               onmouseenter={() => (hoveredGapTarget = g.target_id)}
               onmouseleave={() => (hoveredGapTarget = null)}
               onclick={() => (selectedGapId = g.id)}
+              ondblclick={() => { selectedGapId = g.id; showGapDetailModal = true; }}
             >
               <div style="display:flex;justify-content:space-between;gap:6px;align-items:center;flex-wrap:wrap;">
                 <div style="display:flex;gap:4px;align-items:center;">
@@ -2365,11 +2376,11 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
                 {g.target_id}
                 {#if g.status === 'implemented'} · <span style="color:var(--warn);">Configured in code/IaC — click Verify</span>{/if}
               </div>
-              <div class="gap-actions" onclick={(e) => e.stopPropagation()}>
-                <button class={g.status === 'implemented' ? 'active' : ''} disabled={busy === g.id || readOnly} onclick={() => triggerVerify(g.id)}>
+              <div class="gap-actions">
+                <button class={g.status === 'implemented' ? 'active' : ''} disabled={busy === g.id || readOnly} onclick={(e) => { e.stopPropagation(); triggerVerify(g.id); }}>
                   {busy === g.id ? 'Checking...' : g.status === 'implemented' ? 'Verify Live' : 'Verify'}
                 </button>
-                <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={() => openFixModal(g)}>
+                <button disabled={busy === 'fix:' + g.id || g.status === 'resolved' || readOnly} onclick={(e) => { e.stopPropagation(); openFixModal(g); }}>
                   {busy === 'fix:' + g.id ? 'Running pi...' : 'Try Agent Fix'}
                 </button>
                 {#if agentActionLink(g)?.url}
@@ -2379,13 +2390,14 @@ git -C {lastFixResult.repo_path || '.'} merge {lastFixResult.pr_url.slice(7)}</p
                     target="_blank"
                     rel="noreferrer"
                     title={agentActionLink(g).url}
+                    onclick={(e) => e.stopPropagation()}
                   >
                     {agentActionLink(g).label} &#8599;
                   </a>
                 {:else if agentActionLink(g)?.kind === 'branch'}
                   <button
                     class="btn-link compact ok"
-                    onclick={() => { selectedGapId = g.id; showGapDetailModal = true; }}
+                    onclick={(e) => { e.stopPropagation(); selectedGapId = g.id; showGapDetailModal = true; }}
                     title={agentActionLink(g).branch}
                   >
                     Branch Fix
