@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bismigel/o11y-blueprint/internal/model"
@@ -71,88 +72,100 @@ func FetchLiveTelemetry(ctx context.Context, bp *model.Blueprint, opts Telemetry
 	podCPU := map[string]float64{} // key: ns/podPrefix -> millicores
 	podMem := map[string]float64{} // key: ns/podPrefix -> MiB
 
+	var (
+		unameSamples   []promSample
+		hostCPUSamples []promSample
+		hostMemSamples []promSample
+		podCPUSamples  []promSample
+		podMemSamples  []promSample
+		allRules       []ExistingAlert
+		wg             sync.WaitGroup
+	)
+
 	if strings.TrimSpace(opts.PromURL) != "" {
-		// Map (job, instance) -> nodename via node_uname_info
-		instToHost := map[string]string{}
-		for _, s := range queryPromVector(ctx, opts.PromURL, `node_uname_info`) {
-			inst := s.Metric["instance"]
-			nn := s.Metric["nodename"]
-			if inst != "" && nn != "" {
-				instToHost[inst] = strings.ToLower(nn)
-				if hostOnly := stripPort(inst); hostOnly != "" {
-					instToHost[hostOnly] = strings.ToLower(nn)
-				}
-			}
-		}
-
-		// Host CPU %
-		for _, s := range queryPromVector(ctx, opts.PromURL, `100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100)`) {
-			inst := s.Metric["instance"]
-			if inst == "" {
-				continue
-			}
-			val := round1(s.Value)
-			hostCPU[strings.ToLower(inst)] = val
-			if h := stripPort(inst); h != "" {
-				hostCPU[strings.ToLower(h)] = val
-			}
-			if nn := instToHost[inst]; nn != "" {
-				hostCPU[nn] = val
-			}
-		}
-
-		// Host Memory %
-		for _, s := range queryPromVector(ctx, opts.PromURL, `(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100`) {
-			inst := s.Metric["instance"]
-			if inst == "" {
-				continue
-			}
-			val := round1(s.Value)
-			hostMem[strings.ToLower(inst)] = val
-			if h := stripPort(inst); h != "" {
-				hostMem[strings.ToLower(h)] = val
-			}
-			if nn := instToHost[inst]; nn != "" {
-				hostMem[nn] = val
-			}
-		}
-
-		// K8s Pod CPU (millicores) & Memory (MiB) via cAdvisor
 		nsFilter := ""
 		if strings.TrimSpace(opts.Namespace) != "" {
 			nsFilter = fmt.Sprintf(`namespace=%q,`, strings.TrimSpace(opts.Namespace))
 		}
 		cpuQ := fmt.Sprintf(`sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{%spod!="",container!="",container!="POD"}[5m])) * 1000`, nsFilter)
-		for _, s := range queryPromVector(ctx, opts.PromURL, cpuQ) {
-			ns := strings.ToLower(s.Metric["namespace"])
-			pod := strings.ToLower(s.Metric["pod"])
-			if pod != "" {
-				podCPU[ns+"/"+pod] = round1(s.Value)
-			}
-		}
 		memQ := fmt.Sprintf(`sum by (namespace, pod) (container_memory_working_set_bytes{%spod!="",container!="",container!="POD"}) / 1048576`, nsFilter)
-		for _, s := range queryPromVector(ctx, opts.PromURL, memQ) {
-			ns := strings.ToLower(s.Metric["namespace"])
-			pod := strings.ToLower(s.Metric["pod"])
-			if pod != "" {
-				podMem[ns+"/"+pod] = round1(s.Value)
-			}
-		}
+
+		wg.Add(5)
+		go func() { defer wg.Done(); unameSamples = queryPromVector(ctx, opts.PromURL, `node_uname_info`) }()
+		go func() { defer wg.Done(); hostCPUSamples = queryPromVector(ctx, opts.PromURL, `100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100)`) }()
+		go func() { defer wg.Done(); hostMemSamples = queryPromVector(ctx, opts.PromURL, `(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100`) }()
+		go func() { defer wg.Done(); podCPUSamples = queryPromVector(ctx, opts.PromURL, cpuQ) }()
+		go func() { defer wg.Done(); podMemSamples = queryPromVector(ctx, opts.PromURL, memQ) }()
 	}
 
-	// Existing alert rules from vmalert / Prometheus /api/v1/rules
 	rulesURL := strings.TrimSpace(opts.AlertsURL)
 	if rulesURL == "" {
 		rulesURL = strings.TrimSpace(opts.PromURL)
 	}
-	var allRules []ExistingAlert
 	if rulesURL != "" {
-		allRules = fetchAlertRules(ctx, rulesURL)
-		snap.TotalRules = len(allRules)
-		for _, r := range allRules {
-			if r.State == "firing" {
-				snap.FiringAlerts++
+		wg.Add(1)
+		go func() { defer wg.Done(); allRules = fetchAlertRules(ctx, rulesURL) }()
+	}
+	wg.Wait()
+
+	instToHost := map[string]string{}
+	for _, s := range unameSamples {
+		inst := s.Metric["instance"]
+		nn := s.Metric["nodename"]
+		if inst != "" && nn != "" {
+			instToHost[inst] = strings.ToLower(nn)
+			if hostOnly := stripPort(inst); hostOnly != "" {
+				instToHost[hostOnly] = strings.ToLower(nn)
 			}
+		}
+	}
+	for _, s := range hostCPUSamples {
+		inst := s.Metric["instance"]
+		if inst == "" {
+			continue
+		}
+		val := round1(s.Value)
+		hostCPU[strings.ToLower(inst)] = val
+		if h := stripPort(inst); h != "" {
+			hostCPU[strings.ToLower(h)] = val
+		}
+		if nn := instToHost[inst]; nn != "" {
+			hostCPU[nn] = val
+		}
+	}
+	for _, s := range hostMemSamples {
+		inst := s.Metric["instance"]
+		if inst == "" {
+			continue
+		}
+		val := round1(s.Value)
+		hostMem[strings.ToLower(inst)] = val
+		if h := stripPort(inst); h != "" {
+			hostMem[strings.ToLower(h)] = val
+		}
+		if nn := instToHost[inst]; nn != "" {
+			hostMem[nn] = val
+		}
+	}
+	for _, s := range podCPUSamples {
+		ns := strings.ToLower(s.Metric["namespace"])
+		pod := strings.ToLower(s.Metric["pod"])
+		if pod != "" {
+			podCPU[ns+"/"+pod] = round1(s.Value)
+		}
+	}
+	for _, s := range podMemSamples {
+		ns := strings.ToLower(s.Metric["namespace"])
+		pod := strings.ToLower(s.Metric["pod"])
+		if pod != "" {
+			podMem[ns+"/"+pod] = round1(s.Value)
+		}
+	}
+
+	snap.TotalRules = len(allRules)
+	for _, r := range allRules {
+		if r.State == "firing" {
+			snap.FiringAlerts++
 		}
 	}
 

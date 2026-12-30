@@ -17,6 +17,7 @@ import (
 
 	"github.com/bismigel/o11y-blueprint/internal/chat"
 	"github.com/bismigel/o11y-blueprint/internal/generate"
+	"github.com/bismigel/o11y-blueprint/internal/graph"
 	"github.com/bismigel/o11y-blueprint/internal/integrations"
 	"github.com/bismigel/o11y-blueprint/internal/model"
 	"github.com/bismigel/o11y-blueprint/internal/probes"
@@ -35,6 +36,10 @@ type Server struct {
 	PRCreator    func(ctx context.Context, wtDir, branch string, gap model.Gap) (string, error)
 	ChatPiRunner func(ctx context.Context, dir, prompt string) (string, error)
 	RuntimeExec  func(ctx context.Context, bin string, args ...string) ([]byte, error)
+	telemetryMu  sync.Mutex
+	telemetryKey string
+	telemetryAt  time.Time
+	telemetryVal *verify.TelemetrySnapshot
 }
 
 func New(st *store.Store, repoPath string) *Server {
@@ -115,6 +120,7 @@ func (s *Server) handleBlueprint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bp.Score = scorer.Calculate(bp)
+	graph.Analyze(bp)
 	snaps, _ := s.Store.Snapshots(r.Context(), 30)
 	proj, _ := s.Store.ActiveProject(r.Context())
 	projects, _ := s.Store.ListProjects(r.Context())
@@ -1269,7 +1275,15 @@ func (s *Server) handleSaveRuntimeConfig(w http.ResponseWriter, r *http.Request)
 	if active, err := s.Store.ActiveProject(ctx); err == nil && active != nil {
 		_ = s.Store.SaveProjectState(ctx, active.ID)
 	}
+	s.invalidateTelemetryCache()
 	s.handleGetRuntimeConfig(w, r)
+}
+
+func (s *Server) invalidateTelemetryCache() {
+	s.telemetryMu.Lock()
+	s.telemetryVal = nil
+	s.telemetryKey = ""
+	s.telemetryMu.Unlock()
 }
 
 func (s *Server) handleLiveTelemetry(w http.ResponseWriter, r *http.Request) {
@@ -1279,6 +1293,19 @@ func (s *Server) handleLiveTelemetry(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	forceRefresh := r.URL.Query().Get("refresh") == "1"
+	cacheKey := bp.Project + "|" + bp.GeneratedAt
+	if !forceRefresh {
+		s.telemetryMu.Lock()
+		if s.telemetryVal != nil && s.telemetryKey == cacheKey && time.Since(s.telemetryAt) < 15*time.Second {
+			cached := s.telemetryVal
+			s.telemetryMu.Unlock()
+			writeJSON(w, http.StatusOK, cached)
+			return
+		}
+		s.telemetryMu.Unlock()
+	}
+
 	promURL, _ := s.Store.GetMeta(ctx, "prom_url")
 	alertsURL, _ := s.Store.GetMeta(ctx, "alerts_url")
 	grafanaURL, _ := s.Store.GetMeta(ctx, "grafana_url")
@@ -1297,6 +1324,11 @@ func (s *Server) handleLiveTelemetry(w http.ResponseWriter, r *http.Request) {
 		DatadogSite:       datadogSite,
 		Namespace:         ns,
 	})
+	s.telemetryMu.Lock()
+	s.telemetryKey = cacheKey
+	s.telemetryAt = time.Now()
+	s.telemetryVal = snap
+	s.telemetryMu.Unlock()
 	writeJSON(w, http.StatusOK, snap)
 }
 

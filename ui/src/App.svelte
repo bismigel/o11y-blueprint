@@ -2321,20 +2321,20 @@
               {#if n.discovered_in_runtime}
                 <span class="pill warn">runtime</span>
               {/if}
+              {#if n.spof}
+                <span class="pill danger" title="Single Point of Failure: backs {n.upstream_journeys?.length || 0} journey(s) with an open high/critical gap">SPOF</span>
+              {/if}
               {#if n.host_placement}
                 <span>@ {n.host_placement}</span>
               {/if}
-              {#if liveTelemetry?.by_node?.[n.id]}
-                {@const nt = liveTelemetry.by_node[n.id]}
-                {#if nt.cpu_percent != null}
-                  <span class="pill {nt.cpu_percent > 85 ? 'danger' : nt.cpu_percent > 65 ? 'warn' : 'ok'}" style="font-family:var(--mono);">
-                    CPU {nt.cpu_percent}%{#if nt.mem_percent != null} · Mem {nt.mem_percent}%{/if}
-                  </span>
-                {:else if nt.cpu_millicores != null || nt.mem_mib != null}
-                  <span class="pill ok" style="font-family:var(--mono);">
-                    {#if nt.cpu_millicores != null}{nt.cpu_millicores}m{/if}{#if nt.cpu_millicores != null && nt.mem_mib != null} · {/if}{#if nt.mem_mib != null}{Math.round(nt.mem_mib)}Mi{/if}
-                  </span>
-                {/if}
+              {#if liveTelemetry?.by_node?.[n.id]?.cpu_percent != null}
+                <span class="pill {liveTelemetry.by_node[n.id].cpu_percent > 85 ? 'danger' : liveTelemetry.by_node[n.id].cpu_percent > 65 ? 'warn' : 'ok'}" style="font-family:var(--mono);">
+                  CPU {liveTelemetry.by_node[n.id].cpu_percent}%{#if liveTelemetry.by_node[n.id].mem_percent != null} · Mem {liveTelemetry.by_node[n.id].mem_percent}%{/if}
+                </span>
+              {:else if liveTelemetry?.by_node?.[n.id]?.cpu_millicores != null || liveTelemetry?.by_node?.[n.id]?.mem_mib != null}
+                <span class="pill ok" style="font-family:var(--mono);">
+                  {#if liveTelemetry.by_node[n.id].cpu_millicores != null}{liveTelemetry.by_node[n.id].cpu_millicores}m{/if}{#if liveTelemetry.by_node[n.id].cpu_millicores != null && liveTelemetry.by_node[n.id].mem_mib != null} · {/if}{#if liveTelemetry.by_node[n.id].mem_mib != null}{Math.round(liveTelemetry.by_node[n.id].mem_mib)}Mi{/if}
+                </span>
               {/if}
             </div>
           </div>
@@ -2585,37 +2585,36 @@
             </div>
 
             {#if liveTelemetry?.by_node?.[selectedNode.id]}
-              {@const nt = liveTelemetry.by_node[selectedNode.id]}
               <div class="card" style="border-color:var(--brand-border);">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
                   <strong style="font-size:12px;">Live Telemetry &amp; Monitoring</strong>
                   <button style="padding:2px 7px;font-size:10.5px;" onclick={loadLiveTelemetry}>Refresh</button>
                 </div>
-                {#if nt.cpu_percent != null || nt.mem_percent != null}
+                {#if liveTelemetry.by_node[selectedNode.id].cpu_percent != null || liveTelemetry.by_node[selectedNode.id].mem_percent != null}
                   <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
-                    {#if nt.cpu_percent != null}
-                      <span class="pill {nt.cpu_percent > 85 ? 'danger' : nt.cpu_percent > 65 ? 'warn' : 'ok'}" style="font-family:var(--mono);">CPU: {nt.cpu_percent}%</span>
+                    {#if liveTelemetry.by_node[selectedNode.id].cpu_percent != null}
+                      <span class="pill {liveTelemetry.by_node[selectedNode.id].cpu_percent > 85 ? 'danger' : liveTelemetry.by_node[selectedNode.id].cpu_percent > 65 ? 'warn' : 'ok'}" style="font-family:var(--mono);">CPU: {liveTelemetry.by_node[selectedNode.id].cpu_percent}%</span>
                     {/if}
-                    {#if nt.mem_percent != null}
-                      <span class="pill {nt.mem_percent > 85 ? 'danger' : nt.mem_percent > 70 ? 'warn' : 'ok'}" style="font-family:var(--mono);">Memory: {nt.mem_percent}%</span>
+                    {#if liveTelemetry.by_node[selectedNode.id].mem_percent != null}
+                      <span class="pill {liveTelemetry.by_node[selectedNode.id].mem_percent > 85 ? 'danger' : liveTelemetry.by_node[selectedNode.id].mem_percent > 70 ? 'warn' : 'ok'}" style="font-family:var(--mono);">Memory: {liveTelemetry.by_node[selectedNode.id].mem_percent}%</span>
                     {/if}
                   </div>
                 {/if}
-                {#if nt.cpu_millicores != null || nt.mem_mib != null}
+                {#if liveTelemetry.by_node[selectedNode.id].cpu_millicores != null || liveTelemetry.by_node[selectedNode.id].mem_mib != null}
                   <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
-                    {#if nt.cpu_millicores != null}
-                      <span class="pill ok" style="font-family:var(--mono);">Pod CPU: {nt.cpu_millicores}m</span>
+                    {#if liveTelemetry.by_node[selectedNode.id].cpu_millicores != null}
+                      <span class="pill ok" style="font-family:var(--mono);">Pod CPU: {liveTelemetry.by_node[selectedNode.id].cpu_millicores}m</span>
                     {/if}
-                    {#if nt.mem_mib != null}
-                      <span class="pill ok" style="font-family:var(--mono);">Pod Mem: {Math.round(nt.mem_mib)} MiB</span>
+                    {#if liveTelemetry.by_node[selectedNode.id].mem_mib != null}
+                      <span class="pill ok" style="font-family:var(--mono);">Pod Mem: {Math.round(liveTelemetry.by_node[selectedNode.id].mem_mib)} MiB</span>
                     {/if}
                   </div>
                 {/if}
-                {#if nt.existing_alerts?.length}
+                {#if liveTelemetry.by_node[selectedNode.id].existing_alerts?.length}
                   <div style="margin-top:8px;">
-                    <div style="font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em;font-weight:700;">Existing Alert Rules ({nt.existing_alerts.length})</div>
+                    <div style="font-size:10.5px;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em;font-weight:700;">Existing Alert Rules ({liveTelemetry.by_node[selectedNode.id].existing_alerts.length})</div>
                     <div style="display:flex;flex-direction:column;gap:4px;margin-top:4px;">
-                      {#each nt.existing_alerts as al (al.name)}
+                      {#each liveTelemetry.by_node[selectedNode.id].existing_alerts as al (al.name)}
                         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;">
                           <span style="font-family:var(--mono);word-break:break-all;">{al.name}</span>
                           <span class="pill {al.state === 'firing' ? 'danger' : al.state === 'pending' ? 'warn' : 'ok'}">{al.state === 'firing' ? 'FIRING' : 'OK'}</span>
@@ -2624,9 +2623,9 @@
                     </div>
                   </div>
                 {/if}
-                {#if nt.links?.length}
+                {#if liveTelemetry.by_node[selectedNode.id].links?.length}
                   <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
-                    {#each nt.links as lnk (lnk.url)}
+                    {#each liveTelemetry.by_node[selectedNode.id].links as lnk (lnk.url)}
                       <a class="btn-link compact" href={lnk.url} target="_blank" rel="noreferrer">{lnk.label} &#8599;</a>
                     {/each}
                   </div>
@@ -2730,21 +2729,23 @@
               <span class="melt-tile-val">{allGaps.length}</span>
             </button>
             {#each ['M', 'E', 'L', 'T'] as k (k)}
-              {@const m = meltOverview[k]}
-              {@const pct = m.total > 0 ? Math.round((m.verified / m.total) * 100) : 0}
-              {@const tone = m.total === 0 ? '' : m.verified === m.total ? 'ok' : m.verified === 0 ? 'danger' : 'warn'}
               <button
                 class={filterPillar === k ? 'melt-tile active' : 'melt-tile'}
                 onclick={() => (filterPillar = filterPillar === k ? '' : k)}
-                title="{m.label}: {m.verified} verified, {m.configured} configured, {m.total} total ({pct}%)"
+                title="{meltOverview[k].label}: {meltOverview[k].verified} verified, {meltOverview[k].configured} configured, {meltOverview[k].total} total"
               >
                 <span class="melt-tile-head">
                   <span class="melt-tile-label">{k}</span>
-                  {#if tone}<span class="melt-tile-dot {tone}"></span>{/if}
+                  {#if meltOverview[k].total > 0}
+                    <span class="melt-tile-dot {meltOverview[k].verified === meltOverview[k].total ? 'ok' : meltOverview[k].verified === 0 ? 'danger' : 'warn'}"></span>
+                  {/if}
                 </span>
-                <span class="melt-tile-val">{m.verified}/{m.total}</span>
+                <span class="melt-tile-val">{meltOverview[k].verified}/{meltOverview[k].total}</span>
                 <span class="melt-tile-meter">
-                  <span class="melt-tile-fill {tone}" style="width:{m.verified === 0 && m.total > 0 ? 100 : pct}%;opacity:{m.verified === 0 ? 0.35 : 1};"></span>
+                  <span
+                    class="melt-tile-fill {meltOverview[k].verified === meltOverview[k].total ? 'ok' : meltOverview[k].verified === 0 ? 'danger' : 'warn'}"
+                    style="width:{meltOverview[k].total > 0 ? (meltOverview[k].verified === 0 ? 100 : Math.round((meltOverview[k].verified / meltOverview[k].total) * 100)) : 0}%;opacity:{meltOverview[k].verified === 0 ? 0.35 : 1};"
+                  ></span>
                 </span>
               </button>
             {/each}
