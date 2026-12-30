@@ -303,10 +303,12 @@ func cmdScore(args []string) error {
 func cmdExport(args []string) error {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	var htmlPath, mdPath, dbPath string
+	var demoTelemetry bool
 	var bundles multiFlag
 	fs.StringVar(&htmlPath, "html", "", "Output path for self-contained offline HTML")
 	fs.StringVar(&mdPath, "md", "", "Output path for plain-English Markdown overview ('-' prints to stdout)")
 	fs.Var(&bundles, "bundle", "Additional project DB to bundle into offline HTML as name=dbpath (repeatable)")
+	fs.BoolVar(&demoTelemetry, "demo-telemetry", false, "Embed representative sample live telemetry & alert badges for static demo showcases")
 	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -327,6 +329,7 @@ func cmdExport(args []string) error {
 		return err
 	}
 	bp.Score = scorer.Calculate(bp)
+	graph.Analyze(bp)
 	snapshots, err := st.Snapshots(ctx, 20)
 	if err != nil {
 		snapshots = []model.Snapshot{}
@@ -346,6 +349,7 @@ func cmdExport(args []string) error {
 		bBP, bErr := bSt.LoadBlueprint(ctx)
 		if bErr == nil && bBP != nil {
 			bBP.Score = scorer.Calculate(bBP)
+			graph.Analyze(bBP)
 			bSnaps, _ := bSt.Snapshots(ctx, 20)
 			if bSnaps == nil {
 				bSnaps = []model.Snapshot{}
@@ -355,13 +359,15 @@ func cmdExport(args []string) error {
 				Name:      bName,
 				Blueprint: bBP,
 				Snapshots: bSnaps,
+				Generated: buildOfflineGenerated(bBP),
+				Telemetry: maybeDemoTelemetry(bBP, demoTelemetry),
 			}
 		}
 		_ = bSt.Close()
 	}
 
 	if htmlPath != "" {
-		if err := exportHTML(htmlPath, bp, snapshots, extraProjects); err != nil {
+		if err := exportHTML(htmlPath, bp, snapshots, extraProjects, demoTelemetry); err != nil {
 			return err
 		}
 		fmt.Printf("Wrote offline HTML export to %s\n", htmlPath)
@@ -381,19 +387,78 @@ func cmdExport(args []string) error {
 }
 
 type offlineProjectBundle struct {
-	ID        string           `json:"id"`
-	Name      string           `json:"name"`
-	Blueprint *model.Blueprint `json:"blueprint"`
-	Snapshots []model.Snapshot `json:"snapshots"`
+	ID        string                    `json:"id"`
+	Name      string                    `json:"name"`
+	Blueprint *model.Blueprint          `json:"blueprint"`
+	Snapshots []model.Snapshot          `json:"snapshots"`
+	Generated map[string]*generate.Artifact `json:"generated,omitempty"`
+	Telemetry *verify.TelemetrySnapshot `json:"telemetry,omitempty"`
+}
+
+func buildOfflineGenerated(bp *model.Blueprint) map[string]*generate.Artifact {
+	out := map[string]*generate.Artifact{}
+	for _, t := range []string{"prom", "grafana", "datadog"} {
+		if art, err := generate.Generate(bp, t); err == nil {
+			out[t] = art
+		}
+	}
+	return out
+}
+
+func maybeDemoTelemetry(bp *model.Blueprint, enabled bool) *verify.TelemetrySnapshot {
+	if !enabled || bp == nil {
+		return nil
+	}
+	snap := &verify.TelemetrySnapshot{
+		FetchedAt:  bp.GeneratedAt,
+		ByNode:     map[string]verify.NodeTelemetry{},
+		TotalRules: 12,
+	}
+	hostIdx := 0
+	podIdx := 0
+	for _, n := range bp.Nodes {
+		nt := verify.NodeTelemetry{NodeID: n.ID}
+		if n.RuntimeType == "host" {
+			cpu := float64(28 + (hostIdx*31)%55)
+			mem := float64(46 + (hostIdx*19)%32)
+			nt.CPUPercent = &cpu
+			nt.MemPercent = &mem
+			nt.ExistingAlerts = []verify.ExistingAlert{
+				{Name: "NodeHighCPU", Group: "node-exporter", State: "inactive", Severity: "warning"},
+				{Name: "NodeMemoryPressure", Group: "node-exporter", State: "inactive", Severity: "warning"},
+			}
+			hostIdx++
+		} else if n.Layer == "infra" && n.Platform == "kubernetes" {
+			cpu := float64(14 + (podIdx*17)%80)
+			mem := float64(64 + (podIdx*43)%240)
+			nt.CPUMillicores = &cpu
+			nt.MemMiB = &mem
+			podIdx++
+		} else if n.Layer == "app" {
+			nt.ExistingAlerts = []verify.ExistingAlert{
+				{Name: strings.Title(strings.ReplaceAll(n.Service, "-", "")) + "HighErrorRate", Group: bp.Project + "-red", State: "inactive", Severity: "critical"},
+			}
+		}
+		if nt.CPUPercent != nil || nt.CPUMillicores != nil || len(nt.ExistingAlerts) > 0 {
+			snap.ByNode[n.ID] = nt
+		}
+	}
+	return snap
 }
 
 // exportHTML injects the blueprint (and any bundled extra projects) as window.__BLUEPRINT_DATA__
 // into the embedded single-file UI so the result works fully offline, in read-only mode.
-func exportHTML(path string, bp *model.Blueprint, snapshots []model.Snapshot, extra map[string]offlineProjectBundle) error {
+func exportHTML(path string, bp *model.Blueprint, snapshots []model.Snapshot, extra map[string]offlineProjectBundle, demoTelemetry bool) error {
+	gen := buildOfflineGenerated(bp)
+	tel := maybeDemoTelemetry(bp, demoTelemetry)
 	payload := map[string]any{
 		"blueprint": bp,
 		"readonly":  true,
 		"snapshots": snapshots,
+		"generated": gen,
+	}
+	if tel != nil {
+		payload["telemetry"] = tel
 	}
 	if len(extra) > 0 {
 		all := map[string]offlineProjectBundle{
@@ -402,6 +467,8 @@ func exportHTML(path string, bp *model.Blueprint, snapshots []model.Snapshot, ex
 				Name:      bp.Project,
 				Blueprint: bp,
 				Snapshots: snapshots,
+				Generated: gen,
+				Telemetry: tel,
 			},
 		}
 		for k, v := range extra {

@@ -1,7 +1,11 @@
 [
   {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "service": "checkout-api", "namespace": "checkout", "instance": "checkout-api-abc"}, "health": "up", "scrapeUrl": "http://checkout-api:3000/metrics"},
-  {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "service": "payments-api", "namespace": "checkout"}, "health": "down", "scrapeUrl": "http://payments-api:3000/metrics"},
-  {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "service": "checkout-api", "namespace": "other"}, "health": "up", "scrapeUrl": "http://other:3000/metrics"},
-  {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "__meta_kubernetes_pod_label_app": "checkout-api", "__meta_kubernetes_pod_owner_name": "checkout-api", "namespace": "checkout"}, "health": "down"},
-  {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "service": "web-app", "namespace": "checkout"}, "health": "down", "dropped": true}
+  {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "service": "web-app", "namespace": "checkout", "instance": "web-app-q4n"}, "health": "up", "scrapeUrl": "http://web-app:3000/metrics"},
+  {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "service": "pg-main", "namespace": "checkout", "instance": "pg-main-0"}, "health": "up", "scrapeUrl": "http://pg-main:9187/metrics"},
+  {"labels": {"__name__": "prometheus_io_scrape", "job": "kubernetes-pods", "service": "payments-api", "namespace": "checkout"}, "health": "down", "scrapeUrl": "http://payments-api:3001/metrics"},
+  {"labels": {"job": "node-exporter", "node": "worker-01", "instance": "10.0.10.11:9100"}, "health": "up", "scrapeUrl": "http://10.0.10.11:9100/metrics"},
+  {"labels": {"job": "node-exporter", "node": "worker-02", "instance": "10.0.10.12:9100"}, "health": "up", "scrapeUrl": "http://10.0.10.12:9100/metrics"},
+  {"labels": {"job": "ingress-nginx", "namespace": "ingress-nginx", "instance": "ingress-nginx-0:10254"}, "health": "up", "scrapeUrl": "http://ingress-nginx:10254/metrics"},
+  {"labels": {"job": "coredns", "namespace": "kube-system", "instance": "coredns-0:9153"}, "health": "up", "scrapeUrl": "http://coredns:9153/metrics"},
+  {"labels": {"job": "blackbox-exporter", "instance": "https://checkout.example.com"}, "health": "up", "scrapeUrl": "http://blackbox-exporter:9115/probe"}
 ]
