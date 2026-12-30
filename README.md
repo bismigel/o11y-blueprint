@@ -1,14 +1,17 @@
 # o11y-blueprint
 
-Single-binary Go observability blueprint engine with an embedded Svelte 5 interactive UI. Maps App, Infra, and Network topology, tracks **Verified vs. Configured** readiness, plans a 3-phase **Path to 100%**, and compiles to Grafana Canvas.
+Single-binary Go CLI + embedded Svelte 5 UI that maps your App, Infra, and Network topology, tracks observability gaps through a strict verification lifecycle, and computes a **Validated Score** that only counts runtime-proven checks.
 
 [Live demo](https://bismigel.github.io/o11y-blueprint/) · [Apache 2.0](LICENSE)
 
-| | Quick Scan | Workspace Mode |
-|---|---|---|
-| Storage | In-memory (`MemoryStore`) | Pure-Go SQLite (`modernc.org/sqlite`, `CGO_ENABLED=0`) |
-| Output | Single-file offline `report.html`, `blueprint.json`, Grafana Canvas JSON | Persistent snapshots, strict verification lifecycle, SSE server, BYOA PR dispatcher |
-| Best for | Instant repo audit & offline sharing | Tracking fixes over time with runtime proof |
+## The 4-stage loop
+
+1. **Discovery** — `probe` statically scans your repo, IaC, Kubernetes dumps, and Prometheus target snapshots into a topology graph (services, workloads, hosts, network resources, user journeys) and detects observability gaps.
+2. **Agent-First / Human-Fallback Remediation** — `fix <gap_id>` hands a gap to an agent to implement; gaps that need a human decision are marked `needs_human` with an exact recommended action.
+3. **Runtime Validation** — `verify` proves fixes live (k8s dump, Prometheus snapshots or live read-only endpoints, HTTP/TLS probes). A gap is only `resolved` when a runtime receipt passes; a later failure reopens it as `regression`.
+4. **Validated Score** — `score` reports 0–100% per layer (App / Infra / Network). Only `resolved` checks count; `implemented` (fix seen in code, not yet proven live) does not.
+
+Gap lifecycle: `open` → `agent_in_progress` / `needs_human` → `implemented` → `resolved` → `regression`.
 
 ## Quick start
 
@@ -16,55 +19,56 @@ Single-binary Go observability blueprint engine with an embedded Svelte 5 intera
 cd ui && npm install && npm run build && cd ..
 CGO_ENABLED=0 go build -o o11y-blueprint ./cmd/o11y-blueprint
 
-# Quick Scan (offline report.html)
-./o11y-blueprint scan examples/checkout-platform \
+# 1. Discover topology and gaps (persistent SQLite workspace)
+./o11y-blueprint probe examples/checkout-platform \
   --iac examples/checkout-platform/infra-repo \
   --k8s-dump examples/checkout-platform/k8s-dump.json \
-  --prom-targets examples/checkout-platform/prom-targets.json \
-  --out ./report.html
+  --prom-targets examples/checkout-platform/prom-targets.json
+
+# 2. Validate fixes against runtime evidence
+./o11y-blueprint verify --all \
+  --k8s-dump examples/checkout-platform/k8s-dump.json \
+  --prom-targets examples/checkout-platform/prom-targets.json
+
+# 3. See the Validated Score and open gaps
+./o11y-blueprint score
+
+# 4. Export a self-contained offline HTML report and/or a Markdown overview
+./o11y-blueprint export --html ./report.html --md ./overview.md
+
+# 5. Serve the interactive UI
+./o11y-blueprint serve --port 4173
 ```
 
-Supports Kubernetes YAML + `--k8s-dump` (including `Node` and `Pod.spec.nodeName` placement), Docker Compose, Terraform, NixOS (`networking.hostName`), Ansible YAML inventories, and Prometheus `--prom-targets` snapshots.
+Open `http://127.0.0.1:4173`. All state lives in `.o11y-blueprint/workspace.db` (override with `--db`).
 
-## Workspace Mode
+Supports Kubernetes YAML + `--k8s-dump` (including `Node` and `Pod.spec.nodeName` placement), Docker Compose, Terraform, NixOS, Ansible inventories, and Prometheus `--prom-targets` snapshots.
 
-```sh
-./o11y-blueprint workspace init
-./o11y-blueprint workspace ingest ./examples/checkout-platform \
-  --iac ./examples/checkout-platform/infra-repo \
-  --k8s-dump ./examples/checkout-platform/k8s-dump.json \
-  --prom-targets ./examples/checkout-platform/prom-targets.json
-./o11y-blueprint plan --next
-./o11y-blueprint serve --port 4173 --mode strict
-```
+## Plain-English overview + interactive diagrams
 
-Open `http://127.0.0.1:4173`.
+- `o11y-blueprint export --md overview.md` (or `--md -` for stdout) renders a plain-English Markdown brief: validated score, system inventory, user journeys, and the top 10 open gaps.
+- `o11y-blueprint export --html report.html` injects the blueprint into the embedded single-file UI as `window.__BLUEPRINT_DATA__` (read-only mode) — a fully offline, shareable interactive diagram of your topology, journeys, and gaps.
+- `o11y-blueprint serve` gives the full interactive UI: graph diagrams, gap tracking, chat-driven project notes, and journey editing.
 
-### Execution policies (`strict` | `assisted` | `yolo`)
+## Multi-project & live read-only runtime sync
 
-Configure via `--mode`, `.o11y-blueprint.config.json`, or lock via `O11Y_BLUEPRINT_MODE` (env var always wins):
-
-- **`strict`** *(default)*: Static and snapshot probes only. `/api/dispatch` and live `/api/verify` return `403 Disabled by policy`.
-- **`assisted`**: Read-only live verification against allowlisted targets + single-task BYOA worktree dispatch (opens Draft PR after proof gate).
-- **`yolo`**: Parallel probing, batch phase dispatch, and auto-verify after ingest.
-
-### Strict verification lifecycle
-
-Work items follow `open` → `in_progress` → `implemented` *(static fix seen, amber "Needs Runtime Proof")* → `resolved` *(only when a runtime `VerificationReceipt` passes)* → `regression` *(auto-reopens if a later scan or check fails)*.
-
-## Export to Grafana Canvas
-
-```sh
-./o11y-blueprint export grafana --in examples/checkout-platform/.o11y-blueprint/blueprint.json --out ./grafana
-```
+- The workspace stores multiple **projects**, each with its own sources (app repo, gitops/IaC repo, k8s dump, prom targets) and context notes. Switch, add, and remove projects and sources from the UI (`/api/projects`) — each project keeps its own blueprint state and chat history.
+- **Live read-only runtime sync**: point verification at read-only endpoints — `--prom-url` accepts `http(s)://...` or `k8s://<namespace>/<service>:<port>` (proxied through the Kubernetes API service proxy), plus `--target` for explicit HTTP/TLS probes. The UI's runtime panel (`/api/runtime/sync`) configures namespace, Prometheus/Loki/Tempo-style logs and traces URLs per project. Nothing is ever written to the target cluster; all live checks are read-only.
 
 ## Docker self-hosting
 
 ```sh
-docker compose run --rm blueprint workspace init
-docker compose run --rm blueprint workspace ingest /repo
 docker compose up --build
+# UI on http://127.0.0.1:4173, workspace persisted in the `workspace` volume.
+# Mount a repo read-only at /repo by setting O11Y_REPO (default: ./examples/checkout-platform):
+O11Y_REPO=/path/to/your/repo docker compose up --build
 ```
+
+The image is a multi-stage build: Node 22 builds the Svelte 5 UI, Go 1.24 builds a `CGO_ENABLED=0` static binary with the UI embedded, and a minimal Alpine runtime serves it from `/data`.
+
+## License
+
+Apache 2.0 — see [LICENSE](LICENSE).
 
 ---
 

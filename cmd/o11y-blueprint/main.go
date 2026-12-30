@@ -8,15 +8,18 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/bismigel/o11y-blueprint/internal/graph"
+	"github.com/bismigel/o11y-blueprint/internal/model"
 	"github.com/bismigel/o11y-blueprint/internal/probes"
 	"github.com/bismigel/o11y-blueprint/internal/remediate"
 	"github.com/bismigel/o11y-blueprint/internal/scorer"
 	"github.com/bismigel/o11y-blueprint/internal/server"
 	"github.com/bismigel/o11y-blueprint/internal/store"
 	"github.com/bismigel/o11y-blueprint/internal/verify"
+	"github.com/bismigel/o11y-blueprint/ui"
 )
 
 type multiFlag []string
@@ -43,6 +46,8 @@ func main() {
 		err = cmdVerify(os.Args[2:])
 	case "score":
 		err = cmdScore(os.Args[2:])
+	case "export":
+		err = cmdExport(os.Args[2:])
 	case "serve":
 		err = cmdServe(os.Args[2:])
 	case "-h", "--help", "help":
@@ -68,6 +73,7 @@ Usage:
   o11y-blueprint fix <gap_id> [--repo .] [--db ...]
   o11y-blueprint verify [gap_id | --all] [--k8s-dump ...] [--prom-targets ...] [--prom-url ...] [--target ...] [--db ...]
   o11y-blueprint score [--db ...]
+  o11y-blueprint export [--html <path>] [--md <path>] [--db ...]
   o11y-blueprint serve [--port 4173] [--db ...]`)
 }
 
@@ -266,6 +272,187 @@ func cmdScore(args []string) error {
 		fmt.Printf("  [%s] (%s) %s — %s\n", g.Status, g.Severity, g.ID, g.Title)
 	}
 	return nil
+}
+
+func cmdExport(args []string) error {
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	var htmlPath, mdPath, dbPath string
+	fs.StringVar(&htmlPath, "html", "", "Output path for self-contained offline HTML")
+	fs.StringVar(&mdPath, "md", "", "Output path for plain-English Markdown overview ('-' prints to stdout)")
+	fs.StringVar(&dbPath, "db", defaultDB, "SQLite workspace DB path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if htmlPath == "" && mdPath == "" {
+		return errors.New("export requires --html <path> and/or --md <path>")
+	}
+
+	ctx := context.Background()
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	bp, err := st.LoadBlueprint(ctx)
+	if err != nil {
+		return err
+	}
+	bp.Score = scorer.Calculate(bp)
+	snapshots, err := st.Snapshots(ctx, 20)
+	if err != nil {
+		snapshots = []model.Snapshot{}
+	}
+
+	if htmlPath != "" {
+		if err := exportHTML(htmlPath, bp, snapshots); err != nil {
+			return err
+		}
+		fmt.Printf("Wrote offline HTML export to %s\n", htmlPath)
+	}
+	if mdPath != "" {
+		md := renderMarkdown(bp)
+		if mdPath == "-" {
+			fmt.Print(md)
+		} else {
+			if err := writeFileMkdirAll(mdPath, []byte(md)); err != nil {
+				return err
+			}
+			fmt.Printf("Wrote Markdown overview to %s\n", mdPath)
+		}
+	}
+	return nil
+}
+
+// exportHTML injects the blueprint as window.__BLUEPRINT_DATA__ into the embedded
+// single-file UI so the result works fully offline, in read-only mode.
+func exportHTML(path string, bp *model.Blueprint, snapshots []model.Snapshot) error {
+	data, err := json.Marshal(map[string]any{
+		"blueprint": bp,
+		"readonly":  true,
+		"snapshots": snapshots,
+	})
+	if err != nil {
+		return err
+	}
+	// Neutralize any </script> inside JSON string values so the injection
+	// cannot break out of the script tag.
+	safe := strings.ReplaceAll(string(data), "</script>", `<\/script>`)
+	script := "<script>window.__BLUEPRINT_DATA__ = " + safe + ";</script>\n"
+
+	html := ui.IndexHTML
+	idx := strings.Index(html, "</head>")
+	if idx == -1 {
+		return errors.New("embedded ui index.html has no </head> tag")
+	}
+	html = html[:idx] + script + html[idx:]
+	return writeFileMkdirAll(path, []byte(html))
+}
+
+func writeFileMkdirAll(path string, data []byte) error {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("mkdir %s: %w", dir, err)
+		}
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+// renderMarkdown builds a plain-English overview of the blueprint.
+func renderMarkdown(bp *model.Blueprint) string {
+	var b strings.Builder
+	sc := bp.Score
+
+	fmt.Fprintf(&b, "# Observability Overview: %s\n\n", bp.Project)
+
+	b.WriteString("## Validated Score\n\n")
+	fmt.Fprintf(&b, "- Overall: %d%%\n", sc.Overall)
+	fmt.Fprintf(&b, "- App: %d%%\n", sc.App)
+	fmt.Fprintf(&b, "- Infra: %d%%\n", sc.Infra)
+	fmt.Fprintf(&b, "- Network: %d%%\n", sc.Network)
+	fmt.Fprintf(&b, "- Resolved: %d/%d checks\n", sc.ResolvedChecks, sc.TotalChecks)
+	fmt.Fprintf(&b, "- Configured (implemented, awaiting runtime proof): %d\n", sc.ImplementedChecks)
+	fmt.Fprintf(&b, "- Open: %d\n\n", sc.OpenGaps)
+
+	b.WriteString("## System Inventory\n\n")
+	writeNodeSection(&b, "App Services", bp.Nodes, "app")
+	writeNodeSection(&b, "Infra Workloads & Hosts", bp.Nodes, "infra")
+	writeNodeSection(&b, "Network Resources", bp.Nodes, "network")
+
+	b.WriteString("### OTel Collectors\n\n")
+	collectors := bp.OTelCollectors
+	if len(collectors) == 0 {
+		for _, n := range bp.Nodes {
+			if n.RuntimeType == "collector" {
+				collectors = append(collectors, n.Label)
+			}
+		}
+	}
+	if len(collectors) == 0 {
+		b.WriteString("- None discovered\n")
+	} else {
+		for _, c := range collectors {
+			fmt.Fprintf(&b, "- %s\n", c)
+		}
+	}
+	b.WriteString("\n")
+
+	b.WriteString("## User Journeys\n\n")
+	if len(bp.Journeys) == 0 {
+		b.WriteString("- None discovered\n")
+	}
+	for _, j := range bp.Journeys {
+		fmt.Fprintf(&b, "- %s: %s\n", j.Name, strings.Join(j.Steps, " -> "))
+	}
+	b.WriteString("\n")
+
+	b.WriteString("## Top 10 Open Gaps\n\n")
+	open := make([]model.Gap, 0, len(bp.Gaps))
+	for _, g := range bp.Gaps {
+		if g.Status != model.StatusResolved {
+			open = append(open, g)
+		}
+	}
+	if len(open) == 0 {
+		b.WriteString("No open gaps.\n")
+	} else {
+		b.WriteString("| Priority | Layer | Title | Target | Status |\n")
+		b.WriteString("|---|---|---|---|---|\n")
+		for i, g := range open {
+			if i >= 10 {
+				break
+			}
+			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", g.Priority, g.Layer, g.Title, g.TargetID, g.Status)
+		}
+	}
+	return b.String()
+}
+
+func writeNodeSection(b *strings.Builder, title string, nodes []model.Node, layer string) {
+	fmt.Fprintf(b, "### %s\n\n", title)
+	count := 0
+	for _, n := range nodes {
+		if n.Layer != layer {
+			continue
+		}
+		count++
+		fmt.Fprintf(b, "- %s (`%s`)", n.Label, n.ID)
+		var meta []string
+		if n.Kind != "" {
+			meta = append(meta, n.Kind)
+		}
+		if n.Platform != "" {
+			meta = append(meta, n.Platform)
+		}
+		if len(meta) > 0 {
+			fmt.Fprintf(b, " — %s", strings.Join(meta, ", "))
+		}
+		b.WriteString("\n")
+	}
+	if count == 0 {
+		b.WriteString("- None discovered\n")
+	}
+	b.WriteString("\n")
 }
 
 func cmdServe(args []string) error {
