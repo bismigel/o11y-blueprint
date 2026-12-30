@@ -1311,12 +1311,10 @@
       <span class="sidenav-brand-icon" aria-hidden="true" style="display:inline-flex;align-items:center;">
         <svg width="24" height="24" viewBox="0 0 32 32" fill="none">
           <rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="var(--surface-2)" stroke="var(--border)" stroke-width="1.5"/>
-          <path d="M9.5 11.5V21.5H20.5" stroke="var(--text)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M11.8 19.2L19.6 11.4" stroke="var(--brand)" stroke-width="1.9" stroke-linecap="round" stroke-dasharray="2.4 2.2"/>
-          <circle cx="9.5" cy="9.5" r="2.6" fill="var(--surface-2)" stroke="var(--text)" stroke-width="2"/>
-          <circle cx="9.5" cy="21.5" r="2.8" fill="var(--brand)"/>
-          <circle cx="22" cy="21.5" r="2.6" fill="var(--surface-2)" stroke="var(--text)" stroke-width="2"/>
-          <path d="M22.5 5.2L23.85 8.65L27.3 10L23.85 11.35L22.5 14.8L21.15 11.35L17.7 10L21.15 8.65Z" fill="#f2b84b"/>
+          <path d="M13.5 18.5L9.5 25.5M13.5 18.5L17.5 25.5M13.5 18.5V24.5" stroke="var(--text)" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M7.2 19.6L16.8 12.2L19.8 16.1L9.6 22.1Z" fill="var(--surface-2)" stroke="var(--text)" stroke-width="1.9" stroke-linejoin="round"/>
+          <path d="M15.6 13.1L18.5 16.9" stroke="var(--brand)" stroke-width="2.4" stroke-linecap="round"/>
+          <path d="M23.2 5.4L24.5 8.8L27.9 10.1L24.5 11.4L23.2 14.8L21.9 11.4L18.5 10.1L21.9 8.8Z" fill="#f2b84b"/>
         </svg>
       </span>
       {#if !navCollapsed}
