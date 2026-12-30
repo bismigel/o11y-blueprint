@@ -1071,16 +1071,80 @@ textarea {
 :root.light .melt-chip.verified { color: #15803d; }
 :root.light .melt-chip.configured { color: #b45309; }
 .melt-bar {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 5px;
-  flex-wrap: wrap;
 }
-.melt-bar button {
-  flex: 1;
-  min-width: 58px;
+.melt-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+  overflow: hidden;
+  transition: border-color 0.14s, background 0.14s;
+}
+.melt-tile:hover {
+  border-color: var(--brand-border);
+  background: var(--hover);
+}
+.melt-tile.active {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+.melt-tile.active .melt-tile-label {
+  color: var(--brand-text);
+}
+.melt-tile-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.melt-tile-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.melt-tile-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--muted);
+}
+.melt-tile-dot.ok { background: var(--ok); }
+.melt-tile-dot.warn { background: var(--warn); }
+.melt-tile-dot.danger { background: var(--danger); }
+.melt-tile-val {
+  font-family: var(--mono);
   font-size: 11px;
-  padding: 4px 6px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
 }
+.melt-tile-meter {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2.5px;
+  background: rgba(128, 128, 128, 0.14);
+}
+.melt-tile-fill {
+  height: 100%;
+  transition: width 0.2s ease;
+}
+.melt-tile-fill.ok { background: var(--ok); }
+.melt-tile-fill.warn { background: var(--warn); }
+.melt-tile-fill.danger { background: var(--danger); }
 
 .overview-wrap {
   overflow-y: auto;

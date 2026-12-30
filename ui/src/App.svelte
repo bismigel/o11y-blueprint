@@ -2272,16 +2272,33 @@
           {/if}
         {:else}
           <div class="melt-bar">
-            <button class={filterPillar === '' ? 'active' : ''} onclick={() => (filterPillar = '')}>
-              All ({allGaps.length})
+            <button
+              class={filterPillar === '' ? 'melt-tile active' : 'melt-tile'}
+              onclick={() => (filterPillar = '')}
+              title="Show all MELT gaps"
+            >
+              <span class="melt-tile-head">
+                <span class="melt-tile-label">All</span>
+              </span>
+              <span class="melt-tile-val">{allGaps.length}</span>
             </button>
             {#each ['M', 'E', 'L', 'T'] as k (k)}
+              {@const m = meltOverview[k]}
+              {@const pct = m.total > 0 ? Math.round((m.verified / m.total) * 100) : 0}
+              {@const tone = m.total === 0 ? '' : m.verified === m.total ? 'ok' : m.verified === 0 ? 'danger' : 'warn'}
               <button
-                class={filterPillar === k ? 'active' : ''}
+                class={filterPillar === k ? 'melt-tile active' : 'melt-tile'}
                 onclick={() => (filterPillar = filterPillar === k ? '' : k)}
-                title="{meltOverview[k].label}: {meltOverview[k].verified} verified, {meltOverview[k].configured} configured, {meltOverview[k].total} total"
+                title="{m.label}: {m.verified} verified, {m.configured} configured, {m.total} total ({pct}%)"
               >
-                {k} {meltOverview[k].verified}/{meltOverview[k].total}
+                <span class="melt-tile-head">
+                  <span class="melt-tile-label">{k}</span>
+                  {#if tone}<span class="melt-tile-dot {tone}"></span>{/if}
+                </span>
+                <span class="melt-tile-val">{m.verified}/{m.total}</span>
+                <span class="melt-tile-meter">
+                  <span class="melt-tile-fill {tone}" style="width:{m.verified === 0 && m.total > 0 ? 100 : pct}%;opacity:{m.verified === 0 ? 0.35 : 1};"></span>
+                </span>
               </button>
             {/each}
           </div>
