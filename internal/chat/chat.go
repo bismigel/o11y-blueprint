@@ -149,14 +149,43 @@ func Send(ctx context.Context, opts Options) (*Result, error) {
 		rawOut, err = defaultPiChat(tctx, opts.PiBinary, opts.Model, workDir, prompt, opts.OnLog)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("pi chat failed: %w", err)
+		detail := strings.TrimSpace(rawOut)
+		if len(detail) > 300 {
+			detail = detail[len(detail)-300:]
+		}
+		if detail != "" {
+			return nil, fmt.Errorf("agent chat failed: %w (%s)", err, detail)
+		}
+		return nil, fmt.Errorf("agent chat failed: %w", err)
 	}
 
 	parsed := parseChatResponse(rawOut)
 	var applied []model.ChatAction
 	var actionNotes []string
 
-	for _, act := range parsed.Actions {
+	// Order actions so source setup + discovery (trigger_probe) always run BEFORE
+	// graph/gap overlays (upsert_node/edge/journey/gap), preventing trigger_probe
+	// from wiping AI-added nodes/edges emitted earlier in the same turn.
+	actionPriority := func(t string) int {
+		switch t {
+		case "add_source", "remove_source", "update_notes", "append_notes", "set_target_stack", "set_runtime_config":
+			return 1
+		case "trigger_probe":
+			return 2
+		case "upsert_node", "delete_node", "upsert_edge", "delete_edge", "upsert_journey", "delete_journey", "set_placement", "upsert_gap", "set_needs_human":
+			return 3
+		default:
+			return 4
+		}
+	}
+	orderedActions := append([]model.ChatAction(nil), parsed.Actions...)
+	for i := 1; i < len(orderedActions); i++ {
+		for j := i; j > 0 && actionPriority(orderedActions[j].Type) < actionPriority(orderedActions[j-1].Type); j-- {
+			orderedActions[j], orderedActions[j-1] = orderedActions[j-1], orderedActions[j]
+		}
+	}
+
+	for _, act := range orderedActions {
 		switch act.Type {
 		case "add_source":
 			srcPath := strings.TrimSpace(act.Path)
