@@ -1771,31 +1771,33 @@
         {/each}
       </div>
 
-      <div class="canvas-controls">
-        <button onclick={() => zoomAt(1.15)} title="Zoom in">+</button>
-        <button onclick={() => zoomAt(0.87)} title="Zoom out">-</button>
-        <button onclick={resetView}>Fit Map</button>
-        <button
-          onclick={restoreLayout}
-          disabled={Object.keys(dragOffsets).length === 0}
-          title="Restore all dragged nodes to their original auto-layout positions"
-        >
-          Restore Positions
-        </button>
-        <button
-          class={diagramLocked ? 'active' : ''}
-          onclick={() => (diagramLocked = !diagramLocked)}
-          title={diagramLocked ? 'Unlock diagram to drag nodes' : 'Lock diagram to prevent accidental node dragging'}
-        >
-          {diagramLocked ? 'Locked' : 'Lock Diagram'}
-        </button>
-      </div>
+      <div class="canvas-footer">
+        <div class="canvas-controls">
+          <button onclick={() => zoomAt(1.15)} title="Zoom in">+</button>
+          <button onclick={() => zoomAt(0.87)} title="Zoom out">-</button>
+          <button onclick={resetView}>Fit Map</button>
+          <button
+            onclick={restoreLayout}
+            disabled={Object.keys(dragOffsets).length === 0}
+            title="Restore all dragged nodes to their original auto-layout positions"
+          >
+            Restore
+          </button>
+          <button
+            class={diagramLocked ? 'active' : ''}
+            onclick={() => (diagramLocked = !diagramLocked)}
+            title={diagramLocked ? 'Unlock diagram to drag nodes' : 'Lock diagram to prevent accidental node dragging'}
+          >
+            {diagramLocked ? 'Locked' : 'Lock'}
+          </button>
+        </div>
 
-      <div class="canvas-legend">
-        <span style="color:var(--app);">── Journey / link</span>
-        <span style="color:var(--danger);">- - Visibility gap</span>
-        <span style="color:var(--infra);">- - Runs on server/pod</span>
-        <span style="color:var(--ok);">- - OTel flow</span>
+        <div class="canvas-legend">
+          <span style="color:var(--app);">── Journey / link</span>
+          <span style="color:var(--danger);">- - Visibility gap</span>
+          <span style="color:var(--infra);">- - Runs on server/pod</span>
+          <span style="color:var(--ok);">- - OTel flow</span>
+        </div>
       </div>
     </div>
     {/if}
